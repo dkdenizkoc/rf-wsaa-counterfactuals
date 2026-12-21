@@ -39,4 +39,4 @@ All 14 tests verify Newsvendor strong duality (`M1` vs. `M2`), exact Random Fore
 
 ## Data Source
 
-Place Kaggle's Corporación Favorita `train.csv` inside `data/` only if you wish to regenerate `data/cache_store44_2016-01-01.csv` from scratch. Pre-built `cache_store44_2016-01-01.csv`, `holidays_events.csv`, `oil.csv`, and `stores.csv` are included.
+Pre-built `cache_store44_2016-01-01.csv`, `holidays_events.csv`, `oil.csv`, and `stores.csv` are included, so all notebooks run out of the box. Only if you wish to regenerate `data/cache_store44_2016-01-01.csv` from scratch, download `train.csv` from the [Kaggle Store Sales competition](https://www.kaggle.com/competitions/store-sales-time-series-forecasting/data) and place it inside `data/`.
