@@ -1,0 +1,21 @@
+# Large raw dataset (download from Kaggle: Store Sales - Time Series Forecasting)
+data/train.csv
+
+# Python caches and notebook checkpoints
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# LaTeX build artifacts
+formulation/*.aux
+formulation/*.fdb_latexmk
+formulation/*.fls
+formulation/*.log
+formulation/*.out
+formulation/*.synctex.gz
+formulation/*.toc
+
+# Editor / OS / local notes
+.vscode/
+.DS_Store
+STATUS.md

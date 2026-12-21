@@ -1,0 +1,8 @@
+regime,n_instances,n_feasible,coverage,n_abs_valid,abs_valid_rate,n_proven_infeasible,mean_dist,paired_ratio_vs_R1,mean_sparsity,mean_imm_changed,mean_regret_frac
+R1_unrestricted,20,14,0.7,0,0.0,6,0.767,1.0,1.86,1.0,-0.175
+R2_hard_lock,20,4,0.2,0,0.0,16,0.139,1.0,1.5,0.0,-0.017
+R3_rho_min,20,20,1.0,0,0.0,0,4.236,5.919,6.0,0.0,0.262
+R3_mult_1.05,20,20,1.0,0,0.0,0,0.4,0.207,1.6,0.0,0.517
+R3_mult_1.10,20,20,1.0,0,0.0,0,0.373,0.167,1.4,0.0,0.529
+R3_mult_1.25,20,20,1.0,0,0.0,0,0.345,0.161,1.45,0.0,0.535
+R4_penalized,20,14,0.7,0,0.0,6,7.707,10.054,1.93,0.93,-0.152

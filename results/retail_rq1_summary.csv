@@ -1,0 +1,4 @@
+method,feas_rate,rel_valid_rate,abs_valid_rate,mean_dist,mean_sparsity,mean_cost_z_alt,mean_opt_cost,mean_abs_gap,mean_time_s
+M3: Relative,1.0,1.0,0.0,0.236,1.0,3551.386,3347.486,203.902,0.38
+M4: Absolute,1.0,1.0,1.0,11.847,6.8,4761.484,4761.484,0.0,1.992
+M6: Predictor,1.0,1.0,0.4,11.605,6.4,5655.89,5644.78,11.11,1.604

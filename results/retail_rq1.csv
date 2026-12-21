@@ -1,0 +1,16 @@
+pair,method,status,feasible,rel_valid,abs_valid,distance,sparsity,cost_z_alt,opt_cost,abs_gap,delta_cf,time_s
+0,M3: Relative,GRB.OPTIMAL,True,True,False,0.192,1,2485.46,2433.81,51.65,-2071.73,0.393
+0,M4: Absolute,GRB.OPTIMAL,True,True,True,10.841,6,3561.13,3561.13,-0.0,-9051.13,5.299
+0,M6: Predictor,GRB.OPTIMAL,True,True,False,8.978,5,6203.14,6175.44,27.7,-9093.73,0.956
+1,M3: Relative,GRB.OPTIMAL,True,True,False,0.247,1,3796.61,3615.52,181.1,-1069.86,0.407
+1,M4: Absolute,GRB.OPTIMAL,True,True,True,16.452,8,6409.39,6409.39,0.0,-4643.06,1.36
+1,M6: Predictor,GRB.OPTIMAL,True,True,False,13.001,6,6138.74,6134.81,3.93,-4736.37,0.68
+2,M3: Relative,GRB.OPTIMAL,True,True,False,0.247,1,2346.02,2273.39,72.63,-1118.06,0.413
+2,M4: Absolute,GRB.OPTIMAL,True,True,True,11.265,6,5953.76,5953.76,0.0,-5617.93,1.507
+2,M6: Predictor,GRB.OPTIMAL,True,True,True,16.076,8,5774.63,5774.63,0.0,-5767.95,4.322
+3,M3: Relative,GRB.OPTIMAL,True,True,False,0.247,1,4604.3,4161.93,442.37,-65.33,0.302
+3,M4: Absolute,GRB.OPTIMAL,True,True,True,10.223,7,3941.57,3941.57,-0.0,-2836.73,0.925
+3,M6: Predictor,GRB.OPTIMAL,True,True,True,11.847,7,3939.96,3939.96,-0.0,-2938.5,1.281
+4,M3: Relative,GRB.OPTIMAL,True,True,False,0.247,1,4524.54,4252.78,271.76,-1980.55,0.383
+4,M4: Absolute,GRB.OPTIMAL,True,True,True,10.452,7,3941.57,3941.57,-0.0,-6432.33,0.869
+4,M6: Predictor,GRB.OPTIMAL,True,True,False,8.121,6,6222.98,6199.06,23.92,-6337.19,0.782

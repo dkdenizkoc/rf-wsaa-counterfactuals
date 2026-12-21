@@ -1,0 +1,604 @@
+%==============================================================================
+%  MGT001536 — Advanced Seminar: Operations Research and AI
+%  Mathematical Formulation Reference: Base Model & RQ1--RQ3 Extensions
+%==============================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{setspace}
+\onehalfspacing
+
+\newcommand{\zalt}{z^{\text{alt}}}
+\newcommand{\xcur}{x^{\text{cur}}}
+\newcommand{\xc}{x^{c}}
+\newcommand{\Xact}{\mathcal{X}_{\text{act}}}
+\newcommand{\one}{\mathbb{I}}
+\newcommand{\nobs}{n_{\text{obs}}}
+\newcommand{\nfeat}{n_{\text{feat}}}
+\newcommand{\nprod}{n_{\text{prod}}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+
+\begin{document}
+
+\begin{center}
+  {\Large\bfseries Mathematical Formulations: Contextual RF-wSAA Counterfactuals}\\[0.4em]
+  {\large MGT001536 --- Topic 6: Multi-Item Budget-Constrained Newsvendor \& Extensions (RQ1--RQ3)}\\
+  {\small Deniz Ko\c{c} · 03828506 · Based on \textit{Forel, Parmentier \& Vidal (2023)} and \textit{Parmentier \& Vidal (2021)}}
+\end{center}
+\vspace{0.3em}
+
+\setcounter{tocdepth}{3}
+\tableofcontents
+\vspace{0.4em}
+\noindent\textit{\small Click any entry in the Contents or any model ID in Table~\ref{tab:model_catalog} to jump directly to its standalone formulation.}
+
+\clearpage
+%==============================================================================
+\section{Model Catalog and Quick Navigation}
+%==============================================================================
+
+Table~\ref{tab:model_catalog} summarizes all implemented optimization models (\hyperref[mod:m1]{M1}--\hyperref[mod:m10]{M10}) and the planned extensions for the final paper (\hyperref[mod:m11]{M11} multi-RF product clustering and \hyperref[mod:m12a]{M12a}/\hyperref[mod:m12b]{M12b} absolute bounded-regret formulations). In the Python codebase, unit purchase cost $\kappa_j$ is stored in field \texttt{NewsvendorInstance.a}. At runtime the solver executes only the specific model pair required by a given task (for example, \hyperref[mod:m1]{M1} + \hyperref[mod:m3]{M3} for Relative CF, or \hyperref[mod:m1]{M1} inside the lazy-cut callback of \hyperref[mod:m4]{M4} for Absolute CF).
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}l p{4.1cm} p{2.4cm} p{5.0cm}@{}}
+\toprule
+\textbf{ID} & \textbf{Model Name} & \textbf{Type} & \textbf{Code Symbol / Role} \\
+\midrule
+\hyperref[mod:m1]{M1} & $\text{PrimalNewsvendor}(w)$ & LP & \texttt{PrimalNewsvendorWorkspace} (prescribe $z^*$; Alg.~1 subproblem) \\
+\hyperref[mod:m2]{M2} & $\text{DualNewsvendor}(w)$ & LP & \texttt{add\_dual\_newsvendor\_block} (strong-duality check) \\
+\hyperref[mod:m3]{M3} & Relative CF (Basic / R1) & MILP & \texttt{solve\_relative(lock=False)} \\
+\hyperref[mod:m4]{M4} & Absolute CF (Alg.~1) & MILP + lazy cuts & \texttt{solve\_absolute\_alg1} (primary exact $x^a$ solver) \\
+\hyperref[mod:m5]{M5} & Absolute CF (Dual Coupling) & MILP & \texttt{solve\_absolute\_dual\_coupling} (small-instance validator) \\
+\hyperref[mod:m6]{M6} & Predictor-Level CF (RQ1) & MILP & \texttt{solve\_predictor\_level} (forecast-only baseline) \\
+\hyperref[mod:m7]{M7} & Min-Regret $\rho_{\min}$ (RQ3-R3a) & MILP & \texttt{solve\_min\_regret\_rho} (relative lower bound) \\
+\hyperref[mod:m8]{M8} & Bounded-Regret CF (RQ3-R3b) & MILP & \texttt{solve\_relative(lock=True, regret\_rhs=$\rho\Delta_0$)} \\
+\hyperref[mod:m9]{M9} & Hard-Lock Relative CF (RQ3-R2) & MILP & \texttt{solve\_relative(lock=True)} \\
+\hyperref[mod:m10]{M10} & Penalized Soft-Lock CF (RQ3-R4) & MILP & \texttt{solve\_relative(lock=False, penalties=$\lambda_p^{\text{pen}}$)} \\
+\hyperref[mod:m11]{M11} & Multi-RF Clustered CF & MILP (planned) & Further investigation ($|\mathcal{K}|$ separate forests) \\
+\hyperref[mod:m12a]{M12a} & Absolute Min-Regret $\rho_{\min}^{\text{abs}}$ & MILP (planned) & Epigraph $\rho$ inside Alg.~1 lazy cuts \\
+\hyperref[mod:m12b]{M12b} & $\epsilon$-Optimal Absolute CF & MILP (planned) & Hard-locked Alg.~1 relaxed by $\rho\Delta_0$ \\
+\bottomrule
+\end{tabular}
+\caption{Catalog of complete optimization models, problem classes, and Python implementation mapping.}
+\label{tab:model_catalog}
+\end{table}
+
+\clearpage
+%==============================================================================
+\section{Notation and Index Conventions}
+%==============================================================================
+
+To eliminate symbol collisions across observations, products, context covariates, and tree ensembles, we adopt the unified notation in Table~\ref{tab:notation}. Specifically: (i) $i$ indexes historical observations while $p$ indexes context features; (ii) $\nobs$, $\nfeat$, and $\nprod$ replace overloaded $n, d_x, d_y$; (iii) tree depth is indexed by $\ell \in \mathcal{L}_t$ with left/right children $\text{left}(v), \text{right}(v)$; (iv) RF node flow is denoted $\phi_{t,v}$ rather than $y_{t,v}$ so $y_i$ remains strictly reserved for realized demands; and (v) $\kappa_j$ denotes unit purchase cost per unit of product $j$.
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}l p{10.5cm}@{}}
+\toprule
+\textbf{Symbol} & \textbf{Definition} \\
+\midrule
+$x_i, \xcur, \xc \in \mathbb{R}^{\nfeat}$ & Context vectors ($x_i$: $i$-th historical observation, $\xcur$: current context, $\xc$: counterfactual variable) \\
+$y_i \in \mathbb{R}_+^{\nprod}$ & Uncertain demand vector for observation $i$: $y_i = (y_{i,1},\dots,y_{i,\nprod})$ \\
+$i \in [\nobs] = \{1,\dots,\nobs\}$ & Historical observation index ($\nobs$ observations), with pair $(x_i, y_i)$ \\
+$j \in \mathcal{J} = \{1,\dots,\nprod\}$ & Product (item) index in the multi-item newsvendor portfolio \\
+$p \in \mathcal{P} = \mathcal{P}_N \cup \mathcal{P}_B \cup \mathcal{P}_C$ & Context feature index ($|\mathcal{P}| = \nfeat$): numerical, binary, categorical \\
+$t \in \mathcal{T} = \{1,\dots,T\}$ & Decision tree index in the trained Random Forest (RF) \\
+$v \in \mathcal{V}_t^I \cup \mathcal{V}_t^L$ & Internal split nodes ($\mathcal{V}_t^I$) and leaf nodes ($\mathcal{V}_t^L$) of tree $t$; root $v=0$ \\
+$\ell \in \mathcal{L}_t$ & Internal split depth level in tree $t$; $\mathcal{V}_{t,\ell}^I \subseteq \mathcal{V}_t^I$ internal nodes at depth $\ell$ \\
+$\text{left}(v), \text{right}(v)$ & Left and right child nodes of internal node $v \in \mathcal{V}_t^I$ \\
+$\phi_{t,v} \in [0,1]$ & Node-routing flow variable for tree $t$, node $v$ ($\phi_{t,v} \in \{0,1\}$ at optimum) \\
+$v_t(x) \in \mathcal{V}_t^L$ & Leaf node of tree $t$ visited by context vector $x$ \\
+$L_t(v) \subseteq [\nobs]$ & Set of training observations falling into leaf $v \in \mathcal{V}_t^L$ (count $|L_t(v)|$) \\
+$S_{t,v,i}$ & Precomputed leaf weight $\one(i \in L_t(v))/|L_t(v)|$ for $v \in \mathcal{V}_t^L$, $i \in [\nobs]$ \\
+$z \in \mathcal{Z} \subseteq \mathbb{R}_+^{\nprod}$ & Order-quantity vector; $z^*$ prescribed at $\xcur$, $\zalt$ target decision \\
+$h_j, b_j, \kappa_j > 0;\; K > 0$ & Unit holding, shortage, purchase costs ($\kappa_j$ stored as \texttt{NewsvendorInstance.a}); budget $K$ \\
+$\sigma_p > 0;\; \lambda_p^{\text{pen}} > 0$ & Feature scale and penalty weight (distinct from tree-depth binary $\lambda_{t,\ell}$) \\
+$\delta_i^*, \Delta_0, \rho$ & Cost diff.\ $c(\zalt, y_i) - c(z^*, y_i)$, baseline gap $\sum_i w_i(\xcur)\delta_i^*$, regret fraction $\rho$ \\
+\bottomrule
+\end{tabular}
+\caption{Unified collision-free indices and parameters across the RF-MILP and Newsvendor models.}
+\label{tab:notation}
+\end{table}
+
+\paragraph{Data Matrix Layout ($X$ and $Y$).}
+Each index $i \in [\nobs]$ corresponds to one complete historical observation. Stacking all $\nobs$ observations forms two 2D matrices, $X \in \mathbb{R}^{\nobs \times \nfeat}$ and $Y \in \mathbb{R}^{\nobs \times \nprod}$:
+\begin{equation}
+  X = \begin{bmatrix}
+    x_{1,1} & x_{1,2} & \dots & x_{1,\nfeat} \\
+    \vdots  & \vdots  & \ddots & \vdots \\
+    x_{\nobs,1} & x_{\nobs,2} & \dots & x_{\nobs,\nfeat}
+  \end{bmatrix}_{\nobs \times \nfeat},
+  \qquad
+  Y = \begin{bmatrix}
+    y_{1,1} & y_{1,2} & \dots & y_{1,\nprod} \\
+    \vdots  & \vdots  & \ddots & \vdots \\
+    y_{\nobs,1} & y_{\nobs,2} & \dots & y_{\nobs,\nprod}
+  \end{bmatrix}_{\nobs \times \nprod}.
+\end{equation}
+Row $i$ of $X$ is the context vector $x_i \in \mathbb{R}^{\nfeat}$, and entry $x_{i,p}$ is the $p$-th feature of observation $i$. Even when features are item-specific, all covariates observed in sample $i$ are concatenated into the single vector $x_i$ so that $X$ remains a 2D matrix. Similarly, row $i$ of $Y$ is $y_i \in \mathbb{R}_+^{\nprod}$, where $y_{i,j}$ is the realized demand of product $j$ in observation $i$.
+
+%==============================================================================
+\section{Base Decision Model: Multi-Item Budget-Constrained Newsvendor}
+%==============================================================================
+
+\subsection{Contextual RF-wSAA Problem (Extensive-Form LP)}
+
+Given a trained Random Forest with $T$ trees and any context vector $x \in \mathbb{R}^{\nfeat}$, let $v_t(x) \in \mathcal{V}_t^L$ denote the leaf node of tree $t$ containing $x$. The adaptive sample weight assigned to historical observation $i \in [\nobs]$ is
+\begin{equation}
+  w_i^{\text{RF}}(x) = \frac{1}{T} \sum_{t=1}^T \frac{\one\big(i \in L_t(v_t(x))\big)}{|L_t(v_t(x))|},
+  \qquad \sum_{i=1}^{\nobs} w_i^{\text{RF}}(x) = 1, \quad w_i^{\text{RF}}(x) \ge 0.
+\end{equation}
+Given sample weights $w \in \Delta^{\nobs-1}$, unit overage (holding) costs $h_j > 0$, unit underage (shortage) costs $b_j > 0$, unit purchase costs $\kappa_j > 0$, and shared ordering budget $K > 0$, the multi-item budget-constrained newsvendor problem minimizes weighted sample-average expected cost:
+\begin{equation}
+  \min_{z \in \mathcal{Z}} \; \sum_{i=1}^{\nobs} w_i \, c(z, y_i)
+  = \min_{z \ge 0} \left\{ \sum_{i=1}^{\nobs} w_i \sum_{j=1}^{\nprod} \Big( h_j (z_j - y_{i,j})_+ + b_j (y_{i,j} - z_j)_+ \Big) \;\middle|\; \sum_{j=1}^{\nprod} \kappa_j z_j \le K \right\}.
+\end{equation}
+
+Because $c(z, y_i)$ is piecewise-linear convex in $z$, linearizing $(z_j - y_{i,j})_+$ and $(y_{i,j} - z_j)_+$ introduces $\nobs \cdot \nprod$ continuous auxiliary scenario-cost variables $u_{i,j} \ge 0$. The resulting \textbf{extensive-form linear program} $\text{PrimalNewsvendor}(w)$ is:
+\begin{align}
+  \text{PrimalNewsvendor}(w): \quad \min_{z, u} \quad & \sum_{i=1}^{\nobs} \sum_{j=1}^{\nprod} w_i \, u_{i,j} \label{eq:nv_obj}\\
+  \text{s.t.} \quad & u_{i,j} - h_j z_j \ge -h_j y_{i,j} && \forall i \in [\nobs],\; j \in \mathcal{J} \quad (\text{dual var.\ } \alpha_{i,j} \ge 0) \label{eq:nv_over}\\
+  & u_{i,j} + b_j z_j \ge b_j y_{i,j} && \forall i \in [\nobs],\; j \in \mathcal{J} \quad (\text{dual var.\ } \beta_{i,j} \ge 0) \label{eq:nv_under}\\
+  & -\sum_{j=1}^{\nprod} \kappa_j z_j \ge -K && \hspace{5.5em} (\text{dual var.\ } \gamma \ge 0) \label{eq:nv_budget}\\
+  & z_j \ge 0, \quad u_{i,j} \ge 0 && \forall i \in [\nobs],\; j \in \mathcal{J}. \label{eq:nv_nonneg}
+\end{align}
+Here $z^*$ is obtained by solving $\text{PrimalNewsvendor}(w(\xcur))$. Note that for any fixed decision $z$, its scenario cost $c(z, y_i) = \sum_{j=1}^{\nprod} \big(h_j (z_j - y_{i,j})_+ + b_j (y_{i,j} - z_j)_+\big)$ and pairwise cost difference $\delta_i(\zalt, z^*) = c(\zalt, y_i) - c(z^*, y_i)$ are scalars precomputed offline.
+
+\subsection{Extensive-Form LP Dual (Small-Instance Cross-Check)}
+
+Dualizing \eqref{eq:nv_obj}--\eqref{eq:nv_budget} with dual variables $\alpha_{i,j} \ge 0$, $\beta_{i,j} \ge 0$, and $\gamma \ge 0$ yields the extensive-form dual $\text{DualNewsvendor}(w)$:
+\begin{align}
+  \text{DualNewsvendor}(w): \quad \max_{\alpha, \beta, \gamma \ge 0} \quad & \sum_{i=1}^{\nobs} \sum_{j=1}^{\nprod} \big( -h_j y_{i,j} \alpha_{i,j} + b_j y_{i,j} \beta_{i,j} \big) - K \gamma \label{eq:nv_dual_obj}\\
+  \text{s.t.} \quad & \alpha_{i,j} + \beta_{i,j} \le w_i && \forall i \in [\nobs],\; j \in \mathcal{J} \label{eq:nv_dual_u}\\
+  & \sum_{i=1}^{\nobs} \big( -h_j \alpha_{i,j} + b_j \beta_{i,j} \big) - \kappa_j \gamma \le 0 && \forall j \in \mathcal{J}. \label{eq:nv_dual_z}
+\end{align}
+By LP strong duality, $\text{val}(\text{PrimalNewsvendor}(w)) = \text{val}(\text{DualNewsvendor}(w))$. In Proposition~3.1 of \textit{Forel et al.\ (2023)}, purely linear objectives yield a dual whose size scales with the constraint count rather than $\nobs$. For the multi-item newsvendor, however, \eqref{eq:nv_dual_obj}--\eqref{eq:nv_dual_z} requires $2\nobs \nprod + 1$ dual variables and $(\nobs+1)\nprod$ constraints, so Proposition~3.1 loses compactness. We therefore use $\text{DualNewsvendor}(w)$ strictly as an independent exact dual validator on small instances and employ Algorithm~1 for large-scale absolute explanations.
+
+%==============================================================================
+\section{Random Forest MILP Embedding (Parmentier \& Vidal, 2021)}
+%==============================================================================
+
+\subsection{Tree Branching and Sample-Weight Coupling}
+
+For each tree $t \in \mathcal{T}$ and depth level $\ell \in \mathcal{L}_t$, let $\lambda_{t,\ell} \in \{0,1\}$ equal $1$ if the counterfactual $\xc$ takes the left branch at depth $\ell$ and $0$ otherwise. Let $\phi_{t,v} \in [0,1]$ represent node flow for $v \in \mathcal{V}_t^I \cup \mathcal{V}_t^L$ (corresponding to leaf indicators $l_{t,v} \equiv \phi_{t,v}$ for $v \in \mathcal{V}_t^L$ in \textit{Forel et al.\ (2023)}):
+\begin{align}
+  \phi_{t,0} &= 1 && \forall t \in \mathcal{T} \label{eq:rf_root}\\
+  \phi_{t,v} &= \phi_{t,\text{left}(v)} + \phi_{t,\text{right}(v)} && \forall t \in \mathcal{T},\; v \in \mathcal{V}_t^I \label{eq:rf_flow}\\
+  \sum_{v \in \mathcal{V}_{t,\ell}^I} \phi_{t,\text{left}(v)} &\le \lambda_{t,\ell} && \forall t \in \mathcal{T},\; \ell \in \mathcal{L}_t \label{eq:rf_left}\\
+  \sum_{v \in \mathcal{V}_{t,\ell}^I} \phi_{t,\text{right}(v)} &\le 1 - \lambda_{t,\ell} && \forall t \in \mathcal{T},\; \ell \in \mathcal{L}_t \label{eq:rf_right}\\
+  \phi_{t,v} &\in [0,1] && \forall t \in \mathcal{T},\; v \in \mathcal{V}_t^I \cup \mathcal{V}_t^L \label{eq:rf_phi}\\
+  \lambda_{t,\ell} &\in \{0,1\} && \forall t \in \mathcal{T},\; \ell \in \mathcal{L}_t. \label{eq:rf_lam}
+\end{align}
+\textit{Implementation note:} Constraints \eqref{eq:rf_left} and \eqref{eq:rf_right} together ensure that $\lambda_{t,\ell} \in \{0,1\}$ forces integrality of all $\phi_{t,v}$ variables (completing the symmetric right-branch bound omitted in print in Eq.~(10) of \textit{Parmentier \& Vidal, 2021}). The RF sample weights couple linearly to leaf flows via \textit{Forel et al.\ (2023)}, Eq.~(9):
+\begin{equation}
+  w_i = \frac{1}{T} \sum_{t=1}^T \sum_{v \in \mathcal{V}_t^L} S_{t,v,i} \, \phi_{t,v}, \qquad \forall i \in [\nobs]. \label{eq:rf_weights}
+\end{equation}
+
+\subsection{Feature Consistency Across Splits}
+
+\paragraph{Numerical features ($p \in \mathcal{P}_N$).} Let $[L_p, U_p]$ be the domain of feature $p$ and let $s_p^0 = L_p < s_p^1 < \dots < s_p^{k_p} < s_p^{k_p+1} = U_p$ be all distinct split thresholds across the forest. Let $\mathcal{V}_{t,p,r}^I$ be the internal nodes in tree $t$ splitting on feature $p$ at threshold $s_p^r$ (sending $x_p^c \le s_p^r$ left and $x_p^c > s_p^r$ right). Each continuous order-simplex variable $\mu_p^r \in [0,1]$ represents the normalized fill fraction of interval $[s_p^r, s_p^{r+1}]$:
+\begin{equation}
+  \mu_p^r =
+  \begin{cases}
+    1, & \text{if } x_p^c \ge s_p^{r+1}, \\
+    \dfrac{x_p^c - s_p^r}{s_p^{r+1} - s_p^r}, & \text{if } s_p^r < x_p^c < s_p^{r+1}, \\
+    0, & \text{if } x_p^c \le s_p^r,
+  \end{cases}
+  \qquad r \in \{0,\dots,k_p\}.
+\end{equation}
+With small strict-branching tolerances $\epsilon_{p,r}^L, \epsilon_{p,r}^R > 0$ (accounting for \texttt{scikit-learn} \texttt{float32} threshold storage), the RF split consistency constraints are:
+\begin{align}
+  \mu_p^{r-1} &\ge \mu_p^r && \forall p \in \mathcal{P}_N,\; r \in \{1,\dots,k_p\} \label{eq:num_mono}\\
+  \mu_p^r &\le 1 - \phi_{t,\text{left}(v)} && \forall p \in \mathcal{P}_N,\; r \in \{1,\dots,k_p\},\; t \in \mathcal{T},\; v \in \mathcal{V}_{t,p,r}^I \label{eq:num_left1}\\
+  \mu_p^{r-1} &\le 1 - \epsilon_{p,r}^L \, \phi_{t,\text{left}(v)} && \forall p \in \mathcal{P}_N,\; r \in \{1,\dots,k_p\},\; t \in \mathcal{T},\; v \in \mathcal{V}_{t,p,r}^I \label{eq:num_left2}\\
+  \mu_p^{r-1} &\ge \phi_{t,\text{right}(v)} && \forall p \in \mathcal{P}_N,\; r \in \{1,\dots,k_p\},\; t \in \mathcal{T},\; v \in \mathcal{V}_{t,p,r}^I \label{eq:num_right1}\\
+  \mu_p^r &\ge \epsilon_{p,r}^R \, \phi_{t,\text{right}(v)} && \forall p \in \mathcal{P}_N,\; r \in \{1,\dots,k_p\},\; t \in \mathcal{T},\; v \in \mathcal{V}_{t,p,r}^I \label{eq:num_right2}\\
+  x_p^c &= s_p^0 + \sum_{r=0}^{k_p} (s_p^{r+1} - s_p^r) \mu_p^r && \forall p \in \mathcal{P}_N. \label{eq:num_recon}
+\end{align}
+
+\paragraph{Binary features ($p \in \mathcal{P}_B$).} Assuming splits send $x_p^c = 0$ left and $x_p^c = 1$ right over split nodes $\mathcal{V}_{t,p}^I$:
+\begin{equation}
+  x_p^c \le 1 - \phi_{t,\text{left}(v)}, \quad x_p^c \ge \phi_{t,\text{right}(v)} \quad \forall t \in \mathcal{T},\; v \in \mathcal{V}_{t,p}^I, \qquad x_p^c \in \{0,1\}. \label{eq:bin_cons}
+\end{equation}
+
+\paragraph{Categorical features ($p \in \mathcal{P}_C$).} Let $\mathcal{C}_p$ be the set of categories of feature $p$, encoded via one-hot binary indicators $\nu_{p,q} \in \{0,1\}$:
+\begin{equation}
+  \nu_{p,q} =
+  \begin{cases}
+    1, & \text{if } x_p^c = q, \\
+    0, & \text{if } x_p^c \neq q,
+  \end{cases}
+  \qquad \forall q \in \mathcal{C}_p, \qquad \sum_{q \in \mathcal{C}_p} \nu_{p,q} = 1.
+\end{equation}
+Assuming splits send category $q$ right and others left on one-vs-all split nodes $\mathcal{V}_{t,p,q}^I$:
+\begin{equation}
+  \nu_{p,q} \le 1 - \phi_{t,\text{left}(v)}, \quad \nu_{p,q} \ge \phi_{t,\text{right}(v)} \quad \forall q \in \mathcal{C}_p,\; t \in \mathcal{T},\; v \in \mathcal{V}_{t,p,q}^I, \qquad \nu_{p,q} \in \{0,1\}. \label{eq:cat_cons}
+\end{equation}
+
+\subsection{Scaled Mixed-Type Distance Objective}
+
+Let $\mathcal{F}_{\text{RF}}$ denote the feasible set defined by \eqref{eq:rf_root}--\eqref{eq:cat_cons}. We minimize the feature-scaled $\ell_1$ distance between counterfactual $\xc$ and current context $\xcur$:
+\begin{equation}
+  f(\xc, \nu; \xcur) = \sum_{p \in \mathcal{P}_N} \frac{|x_p^c - \xcur_p|}{\sigma_p}
+  + \sum_{p \in \mathcal{P}_B} \frac{|x_p^c - \xcur_p|}{\sigma_p}
+  + \sum_{p \in \mathcal{P}_C} \frac{1}{2} \sum_{q \in \mathcal{C}_p} |\nu_{p,q} - \nu_{p,q}^{\text{cur}}|, \label{eq:l1_dist}
+\end{equation}
+where $\sigma_p > 0$ is a feature scale factor (e.g., $\sigma_p = 1$ for unscaled synthetic features, or training standard deviation / MAD for heterogeneous retail features). Linearization of $|x_p^c - \xcur_p|$ uses standard split variables $\eta_p^+ - \eta_p^- = x_p^c - \xcur_p$ with $\eta_p^+, \eta_p^- \ge 0$.
+
+%==============================================================================
+\section{Counterfactual Formulations and Synthetic Validation}
+%==============================================================================
+
+\subsection{Relative Counterfactual Explanation (\texorpdfstring{$x^r$}{xr})}
+
+A relative explanation $\xc = x^r$ guarantees $\sum_{i=1}^{\nobs} w_i(\xc) c(\zalt, y_i) \le \sum_{i=1}^{\nobs} w_i(\xc) c(z^*, y_i)$ (\textit{Forel et al., 2023}, Eq.~8):
+\begin{align}
+  \min_{\xc, \nu, \phi, \lambda, \mu, w} \quad & f(\xc, \nu; \xcur) \label{eq:rel_obj}\\
+  \text{s.t.} \quad & (\xc, \nu, \phi, \lambda, \mu, w) \in \mathcal{F}_{\text{RF}} \label{eq:rel_rf}\\
+  & \sum_{i=1}^{\nobs} w_i \, \delta_i(\zalt, z^*) \le 0. \label{eq:rel_crit}
+\end{align}
+
+\subsection{Absolute Counterfactual Explanation (\texorpdfstring{$x^a$}{xa}): Algorithm 1 vs.\ Dual}
+
+An absolute explanation $\xc = x^a$ requires $\zalt \in \argmin_{z \in \mathcal{Z}} \sum_{i=1}^{\nobs} w_i(\xc) c(z, y_i)$.
+
+\paragraph{Primary solver (Algorithm 1 with Lazy Callbacks).}
+Inside a single MILP branch-and-bound run initialized with \eqref{eq:rel_obj}--\eqref{eq:rel_crit}, whenever an integer-feasible RF path $(x^{c,(k)}, \phi^{(k)}, w^{(k)})$ is found at an incumbent callback node, we solve the Newsvendor subproblem $\text{PrimalNewsvendor}(w^{(k)})$ to obtain $z_k^*$. If $\sum_{i=1}^{\nobs} w_i^{(k)} \delta_i(\zalt, z_k^*) > \tau_{\text{tol}}$, then $\zalt$ is not optimal at $x^{c,(k)}$ and we add two lazy constraints:
+\begin{align}
+  \sum_{t=1}^T \phi_{t, v_t(x^{c,(k)})} &\le T - 1 && \text{(Leaf region cut, \textit{Forel et al.}, Eq.~11)} \label{eq:lazy_leaf}\\
+  \sum_{i=1}^{\nobs} w_i \, \delta_i(\zalt, z_k^*) &\le 0 && \text{(Valid inequality, \textit{Forel et al.}, Eq.~13)}, \label{eq:lazy_valid}
+\end{align}
+where $v_t(x^{c,(k)}) \in \mathcal{V}_t^L$ is the leaf visited by $x^{c,(k)}$ in tree $t$.
+
+\paragraph{Small-instance verification model (Extensive-Form Dual Coupling).}
+For small $\nobs$ and $\nprod$, we cross-check Algorithm~1 by solving the single-level MILP coupling $\mathcal{F}_{\text{RF}}$ directly with $\text{DualNewsvendor}(w)$ from \eqref{eq:nv_dual_obj}--\eqref{eq:nv_dual_z} and replacing \eqref{eq:rel_crit} by:
+\begin{equation}
+  \sum_{i=1}^{\nobs} w_i \, c(\zalt, y_i) \le \sum_{i=1}^{\nobs} \sum_{j=1}^{\nprod} \big( -h_j y_{i,j} \alpha_{i,j} + b_j y_{i,j} \beta_{i,j} \big) - K \gamma.
+\end{equation}
+
+\subsection{Synthetic Benchmark Setup (Table 2 Replication)}
+
+Following Appendix~C.1 of \textit{Forel et al.\ (2023)}, we generate $\nobs \in \{50, 100, 200\}$ training observations with $\nfeat = 2$, $\nprod = 20$, $T \in \{100, 200\}$, $X = (X_1, X_2) \sim \mathcal{N}(0, I_2)$, and independent conditional demands truncated below at $0$:
+\begin{equation}
+  Y_j \mid X = (x_1, x_2) \sim
+  \begin{cases}
+    \text{TruncNormal}_{[0,\infty)}\big(3, \exp(x_1)\big), & j \le \nprod / 2, \\
+    \text{TruncNormal}_{[0,\infty)}\big(3, \exp(x_2)\big), & j > \nprod / 2,
+  \end{cases}
+\end{equation}
+with $h_j = j$, $b_j = 10 h_j$, $\kappa_j = 1$, and $K = 5 \nprod$.
+Pairwise test instances $(\xcur, x^{\text{alt}})$ yield $(z^*, \zalt)$, excluding symmetric contexts where $\sum_{i=1}^{\nobs} w_i(\xcur) \delta_i(\zalt, z^*) = 0$.
+
+%==============================================================================
+\section{Semi-Real Retail Setup and Research Questions (RQ1--RQ3)}
+%==============================================================================
+
+\subsection{Semi-Real Retail Problem Instance}
+
+On a chronological subset of a retail demand dataset (e.g., Corporaci\'on Favorita, single store, $\nprod$ product families), we drop lagged sales features and partition covariates into actionable operational levers $\mathcal{P}_{\text{act}}$ (e.g., family-level promotions) and immutable external/calendar features $\mathcal{P}_{\text{imm}}$ (day-of-week, month, holiday indicators, oil price). Using holding/shortage cost parameters $(h_j, b_j)$, unit purchase costs $\kappa_j > 0$, and an active shared budget $\sum_{j=1}^{\nprod} \kappa_j z_j \le K$, we evaluate contextual RF-wSAA against non-contextual SAA ($w_i = 1/\nobs$).
+
+\subsection{RQ1: Decision-Level vs.\ Predictor-Level Explanations}
+
+To isolate cross-product budget substitution effects missed by forecast-only XAI, we compare our decision-level counterfactual $x_{\text{dec}}^r$ from \eqref{eq:rel_obj}--\eqref{eq:rel_crit} against a \textbf{predictor-level RF counterfactual} $x_{\text{pred}}^c$. Let $\hat{y}_j(\xc) = \sum_{i=1}^{\nobs} w_i(\xc) y_{i,j}$ be the RF demand forecast for product $j$. Under a shared budget, changing $z^*$ to $\zalt$ reflects shifts in relative marginal demand across items. For a chosen target product subset $\mathcal{J}_{\text{inc}} \subseteq \mathcal{J}$ where $\zalt_j > z_j^*$ (or target forecast $\hat{y}^{\text{alt}} = \hat{y}(x^{\text{alt}})$), the predictor-level MILP solves:
+\begin{align}
+  x_{\text{pred}}^c \in \argmin_{\xc, \nu, \phi, \lambda, \mu, w} \quad & f(\xc, \nu; \xcur) \\
+  \text{s.t.} \quad & (\xc, \nu, \phi, \lambda, \mu, w) \in \mathcal{F}_{\text{RF}} \\
+  & \sum_{i=1}^{\nobs} w_i y_{i,j} \ge \hat{y}_j^{\text{target}} \quad \forall j \in \mathcal{J}_{\text{inc}} \quad \text{(or } \sum_{i=1}^{\nobs} w_i y_{i,j} \le \hat{y}_j^{\text{target}} \text{ for } \mathcal{J}_{\text{dec}}\text{)}.
+\end{align}
+We evaluate whether $x_{\text{pred}}^c$ achieves decision validity under the true budgeted Newsvendor objective $\sum_i w_i(x_{\text{pred}}^c)\delta_i(\zalt, z^*) \le 0$ and compare feature edits against $x_{\text{dec}}^r$ and $x_{\text{dec}}^a$.
+
+\subsection{RQ2: Resampling Stability and Empirical Faithfulness}
+
+To measure sensitivity to both data sampling and RF algorithmic randomness, we generate $B$ contiguous block-resampled training sets $\mathcal{D}^{(b)}$ (block length $L_B$) paired with $S$ RF random seeds $s \in \mathcal{S}$, yielding predictors $w^{(b,s)}(\xc)$ and counterfactuals $x^{c,(b,s)}$ (fixing $\xcur$, $z^*$, $\zalt$ from a reference run or per-run). Given a reference counterfactual $x^{c,\text{ref}}$ and held-out future validation set $\mathcal{D}_{\text{val}} = \{(x_m, y_m)\}_{m=1}^M$, we measure:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Refit / Model Validity:} Fraction of $(b,s)$ models where $x^{c,\text{ref}}$ remains valid under $w^{(b,s)}$, i.e., $\sum_{i \in \mathcal{D}^{(b)}} w_i^{(b,s)}(x^{c,\text{ref}})\,\delta_i(\zalt, z^*) \le 0$.
+  \item \textbf{Empirical Out-of-Sample Validity:} Using kernel/neighbor weights $\tilde{w}_m(x^{c,(b,s)})$ over $\mathcal{D}_{\text{val}}$, whether $\sum_{m=1}^M \tilde{w}_m(x^{c,(b,s)})\,\delta_m(\zalt, z^*) \le 0$.
+  \item \textbf{Explanation Stability:} Variance of distance $f(x^{c,(b,s)}, \xcur)$, pairwise $\ell_1$ dispersion $\|x^{c,(b,s)} - x^{c,(b',s')}\|_1$, and Jaccard similarity of active modified feature sets $\{p : |x_p^{c,(b,s)} - \xcur_p| > \tau\}$.
+\end{enumerate}
+
+\subsection{RQ3: Hard vs.\ Soft Actionability Regimes}
+
+Let $\Xact = \{\xc \in \mathcal{X} : x_p^c = \xcur_p \;\forall p \in \mathcal{P}_{\text{imm}}\}$ be the actionable subspace locking all immutable features, and define the baseline cost gap at $\xcur$ as
+\begin{equation}
+  \Delta_0 = \sum_{i=1}^{\nobs} w_i(\xcur) \, \delta_i(\zalt, z^*) > 0.
+\end{equation}
+Under scaled distance $f(\xc, \nu; \xcur)$, we formulate and compare four actionability regimes (illustrated below for relative explanations, and directly extensible to Algorithm~1 for absolute explanations):
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=4pt]
+  \item \textbf{Regime 1 (Unrestricted):} Minimize $f(\xc, \nu; \xcur)$ subject to $\mathcal{F}_{\text{RF}}$ and $\sum_{i=1}^{\nobs} w_i \delta_i(\zalt, z^*) \le 0$.
+
+  \item \textbf{Regime 2 (Hard-Lock):} Add $\xc \in \Xact$ ($x_p^c = \xcur_p$ via fixing $\mu_p^r$, $x_p^c$, or $\nu_{p,q}$ for all $p \in \mathcal{P}_{\text{imm}}$). If no promotion-only path flips the decision, the MILP is infeasible.
+
+  \item \textbf{Regime 3 (Bounded-Regret Relaxation, $\xi = \rho \Delta_0$):} Adapting the multiplicative tolerance $\alpha \ge 1$ of \textit{Kurtz, Birbil \& den Hertog (2026)} additively to contextual wSAA, keep $\xc \in \Xact$ strictly locked and relax the cost-improvement threshold by fraction $\rho \in [\rho_{\min}, 1)$:
+  \begin{equation}
+    \min \; f(\xc, \nu; \xcur) \quad \text{s.t.} \quad (\xc, \nu, \phi, \lambda, \mu, w) \in \mathcal{F}_{\text{RF}},\; \xc \in \Xact,\; \sum_{i=1}^{\nobs} w_i \, \delta_i(\zalt, z^*) \le \rho \Delta_0.
+  \end{equation}
+  Note that $\rho = 1$ trivially returns $\xc = \xcur$ at zero distance, while the minimum achievable regret fraction under hard locking is computed exactly via the linear-objective MILP
+  \begin{equation}
+    \rho_{\min} = \min_{\xc \in \Xact} \; \frac{1}{\Delta_0} \sum_{i=1}^{\nobs} w_i(\xc) \, \delta_i(\zalt, z^*).
+  \end{equation}
+
+  \item \textbf{Regime 4 (Feature-Penalized Relaxation, $\lambda_p$):} Permit changes across $\mathcal{P}$ while imposing hierarchical feature weights $\lambda_p$ ($0 < \lambda_{\text{act}} \ll \lambda_{\text{semi}} \ll \lambda_{\text{imm}}$) in the objective:
+  \begin{equation}
+    \min \; \sum_{p \in \mathcal{P}_N \cup \mathcal{P}_B} \lambda_p \frac{|x_p^c - \xcur_p|}{\sigma_p} + \sum_{p \in \mathcal{P}_C} \frac{\lambda_p}{2} \sum_{q \in \mathcal{C}_p} |\nu_{p,q} - \nu_{p,q}^{\text{cur}}|
+    \quad \text{s.t.} \quad \mathcal{F}_{\text{RF}},\; \sum_{i=1}^{\nobs} w_i \, \delta_i(\zalt, z^*) \le 0.
+  \end{equation}
+\end{enumerate}
+
+\clearpage
+%==============================================================================
+\section{Complete End-to-End Models (Standalone Reference)}
+%==============================================================================
+
+While Sections~3--6 introduce each modeling block separately, this section writes out every optimization model listed in Table~\ref{tab:model_catalog} as a single self-contained problem (objective, all constraints, and all variable domains together), covering all implemented models (\hyperref[mod:m1]{M1}--\hyperref[mod:m10]{M10}) and the planned extensions (\hyperref[mod:m11]{M11} and \hyperref[mod:m12a]{M12a}/\hyperref[mod:m12b]{M12b}).
+
+\noindent Below, every model is printed in \textbf{fully expanded form} with no shorthand symbols for the Random Forest routing block, feature-consistency constraints, or linearized $\ell_1$ objective, so each model can be read on its own from start to finish. Let $q_p^{\text{cur}} \in \mathcal{C}_p$ be the factual category of feature $p$ at $\xcur$, $\delta_i^* = c(\zalt, y_i) - c(z^*, y_i)$, and $\Delta_0 = \sum_{i=1}^{\nobs} w_i(\xcur)\delta_i^* > 0$.
+
+\newcommand{\DistUnweighted}{%
+  \sum_{p \in \mathcal{P}_N \cup \mathcal{P}_B} \frac{1}{\sigma_p}(\eta_p^+ + \eta_p^-)
+  + \sum_{p \in \mathcal{P}_C} \frac{1}{\sigma_p}\big(1 - \nu_{p,q_p^{\text{cur}}}\big)%
+}
+\newcommand{\DistWeighted}{%
+  \sum_{p \in \mathcal{P}_N \cup \mathcal{P}_B} \frac{\lambda_p^{\text{pen}}}{\sigma_p}(\eta_p^+ + \eta_p^-)
+  + \sum_{p \in \mathcal{P}_C} \frac{\lambda_p^{\text{pen}}}{\sigma_p}\big(1 - \nu_{p,q_p^{\text{cur}}}\big)%
+}
+\newcommand{\RFConstraints}{%
+  & \phi_{t,0} = 1 && \forall t \in \mathcal{T} \\
+  & \phi_{t,v} = \phi_{t,\text{left}(v)} + \phi_{t,\text{right}(v)} && \forall t \in \mathcal{T},\; v \in \mathcal{V}_t^I \\
+  & \sum_{v \in \mathcal{V}_{t,\ell}^I} \phi_{t,\text{left}(v)} \le \lambda_{t,\ell},\;\;
+    \sum_{v \in \mathcal{V}_{t,\ell}^I} \phi_{t,\text{right}(v)} \le 1 - \lambda_{t,\ell} && \forall t \in \mathcal{T},\; \ell \in \mathcal{L}_t \\
+  & w_i = \frac{1}{T} \sum_{t=1}^T \sum_{v \in \mathcal{V}_t^L} S_{t,v,i}\,\phi_{t,v} && \forall i \in [\nobs] \\
+  & \mu_p^{r-1} \ge \mu_p^r && \forall p \in \mathcal{P}_N,\; r \in \{1,\dots,k_p\} \\
+  & \mu_p^r \le 1 - \phi_{t,\text{left}(v)},\;\;
+    \mu_p^{r-1} \le 1 - \epsilon_{p,r}^L \phi_{t,\text{left}(v)} && \forall p \in \mathcal{P}_N,\; r,\; t,\; v \in \mathcal{V}_{t,p,r}^I \\
+  & \mu_p^{r-1} \ge \phi_{t,\text{right}(v)},\;\;
+    \mu_p^r \ge \epsilon_{p,r}^R \phi_{t,\text{right}(v)} && \forall p \in \mathcal{P}_N,\; r,\; t,\; v \in \mathcal{V}_{t,p,r}^I \\
+  & \xc_p = s_p^0 + \sum_{r=0}^{k_p} (s_p^{r+1} - s_p^r)\,\mu_p^r && \forall p \in \mathcal{P}_N \\
+  & \xc_p \le 1 - \phi_{t,\text{left}(v)},\;\; \xc_p \ge \phi_{t,\text{right}(v)} && \forall p \in \mathcal{P}_B,\; t,\; v \in \mathcal{V}_{t,p}^I \\
+  & \sum_{q \in \mathcal{C}_p} \nu_{p,q} = 1 && \forall p \in \mathcal{P}_C \\
+  & \nu_{p,q} \le 1 - \phi_{t,\text{left}(v)},\;\; \nu_{p,q} \ge \phi_{t,\text{right}(v)} && \forall p \in \mathcal{P}_C,\; q \in \mathcal{C}_p,\; t,\; v \in \mathcal{V}_{t,p,q}^I%
+}
+\newcommand{\EtaRows}{%
+  & \eta_p^+ - \eta_p^- = \xc_p - \xcur_p && \forall p \in \mathcal{P}_N \cup \mathcal{P}_B \\
+  & \eta_p^+, \eta_p^- \ge 0 && \forall p \in \mathcal{P}_N \cup \mathcal{P}_B%
+}
+\newcommand{\RFDomains}{%
+  & \phi_{t,v} \in [0,1],\; \lambda_{t,\ell} \in \{0,1\},\; w_i \in [0,1] && \forall t,\; v,\; \ell,\; i \\
+  & \mu_p^r \in [0,1],\; \xc_{p'} \in \{0,1\},\; \nu_{p'',q} \in \{0,1\} && \forall p \in \mathcal{P}_N,\; p' \in \mathcal{P}_B,\; p'' \in \mathcal{P}_C%
+}
+\newcommand{\HardLockRows}{%
+  & \mu_p^r = \mu_p^{r,\text{cur}},\;\; \xc_p = \xcur_p && \forall p \in \mathcal{P}_{\text{imm}} \cap \mathcal{P}_N,\; r \in \{0,\dots,k_p\} \\
+  & \xc_p = \xcur_p && \forall p \in \mathcal{P}_{\text{imm}} \cap \mathcal{P}_B \\
+  & \nu_{p,q} = \nu_{p,q}^{\text{cur}} && \forall p \in \mathcal{P}_{\text{imm}} \cap \mathcal{P}_C,\; q \in \mathcal{C}_p \\
+  & \phi_{t,\text{right}(v)} = 0 \;\text{ or }\; \phi_{t,\text{left}(v)} = 0 && \text{if } \xcur_p = s_p^r \text{ (\texttt{float32} side)}%
+}
+
+\subsection{Decision Models (M1 and M2)}
+
+\phantomsection\label{mod:m1}\addcontentsline{toc}{subsubsection}{(M1) PrimalNewsvendor(w)}
+\noindent\textbf{(M1) PrimalNewsvendor$(w)$:}
+{\small
+\begin{align*}
+  \min_{z, u} \quad & \sum_{i=1}^{\nobs} \sum_{j=1}^{\nprod} w_i \, u_{i,j} \\
+  \text{s.t.} \quad & u_{i,j} - h_j z_j \ge -h_j y_{i,j} && \forall i \in [\nobs],\; j \in \mathcal{J} \quad (\text{dual var.\ } \alpha_{i,j} \ge 0) \\
+  & u_{i,j} + b_j z_j \ge b_j y_{i,j} && \forall i \in [\nobs],\; j \in \mathcal{J} \quad (\text{dual var.\ } \beta_{i,j} \ge 0) \\
+  & -\sum_{j=1}^{\nprod} \kappa_j z_j \ge -K && (\text{dual var.\ } \gamma \ge 0) \\
+  & z_j \ge 0,\; u_{i,j} \ge 0 && \forall i \in [\nobs],\; j \in \mathcal{J}.
+\end{align*}
+}
+
+\phantomsection\label{mod:m2}\addcontentsline{toc}{subsubsection}{(M2) DualNewsvendor(w)}
+\noindent\textbf{(M2) DualNewsvendor$(w)$:}
+{\small
+\begin{align*}
+  \max_{\alpha, \beta, \gamma} \quad & \sum_{i=1}^{\nobs} \sum_{j=1}^{\nprod} \big(-h_j y_{i,j} \alpha_{i,j} + b_j y_{i,j} \beta_{i,j}\big) - K \gamma \\
+  \text{s.t.} \quad & \alpha_{i,j} + \beta_{i,j} \le w_i && \forall i \in [\nobs],\; j \in \mathcal{J} \\
+  & \sum_{i=1}^{\nobs} \big(-h_j \alpha_{i,j} + b_j \beta_{i,j}\big) - \kappa_j \gamma \le 0 && \forall j \in \mathcal{J} \\
+  & \alpha_{i,j} \ge 0,\; \beta_{i,j} \ge 0,\; \gamma \ge 0 && \forall i \in [\nobs],\; j \in \mathcal{J}.
+\end{align*}
+}
+
+\clearpage
+\subsection{Basic Counterfactual Models (M3, M4, and M5)}
+
+\phantomsection\label{mod:m3}\addcontentsline{toc}{subsubsection}{(M3) Relative CF (Basic / R1)}
+\noindent\textbf{(M3) Relative CF (Basic / RQ3-R1):}
+{\small
+\begin{align*}
+  \min_{\xc, \nu, \phi, \lambda, \mu, w, \eta} \quad & \DistUnweighted \\
+  \text{s.t.} \quad
+  & \sum_{i=1}^{\nobs} w_i \, \delta_i^* \le 0 \\
+  \RFConstraints \\
+  \EtaRows \\
+  \RFDomains.
+\end{align*}
+}
+
+\medskip
+\phantomsection\label{mod:m4}\addcontentsline{toc}{subsubsection}{(M4) Absolute CF (Alg. 1)}
+\noindent\textbf{(M4) Absolute CF (Algorithm~1, Lazy-Cut MILP):}
+{\small
+\begin{align*}
+  \min_{\xc, \nu, \phi, \lambda, \mu, w, \eta} \quad & \DistUnweighted \\
+  \text{s.t.} \quad
+  & \sum_{i=1}^{\nobs} w_i \, \delta_i^* \le 0 \\
+  \RFConstraints \\
+  \EtaRows \\
+  \RFDomains.
+\end{align*}
+}
+\noindent\textit{Dynamic lazy cuts added inside the callback:} On each integer-feasible incumbent $(x^{c,(k)}, \phi^{(k)}, w^{(k)})$, solve $z_k^* \in \text{M1}(w^{(k)})$. If $\sum_{i=1}^{\nobs} w_i^{(k)} \big(c(\zalt, y_i) - c(z_k^*, y_i)\big) > \tau_{\text{tol}}$, add:
+\begin{equation*}
+  \sum_{t=1}^T \phi_{t, v_t(x^{c,(k)})} \le T - 1, \qquad
+  \sum_{i=1}^{\nobs} w_i \big(c(\zalt, y_i) - c(z_k^*, y_i)\big) \le 0.
+\end{equation*}
+\textit{Remark:} M4 does \textbf{not} use dual variables or LP duality; therefore its lower-level subproblem M1 can even be replaced by an integer/MIP Newsvendor without altering the branch-and-cut logic.
+
+\clearpage
+\phantomsection\label{mod:m5}\addcontentsline{toc}{subsubsection}{(M5) Absolute CF (Dual Coupling)}
+\noindent\textbf{(M5) Absolute CF (Dual Coupling Validator):}
+{\small
+\begin{align*}
+  \min_{\substack{\xc, \nu, \phi, \lambda, \mu, w, \eta \\ \alpha, \beta, \gamma}} \quad & \DistUnweighted \\
+  \text{s.t.} \quad
+  & \sum_{i=1}^{\nobs} w_i \, c(\zalt, y_i) \le \sum_{i=1}^{\nobs} \sum_{j=1}^{\nprod} \big(-h_j y_{i,j} \alpha_{i,j} + b_j y_{i,j} \beta_{i,j}\big) - K \gamma \\
+  & \alpha_{i,j} + \beta_{i,j} \le w_i && \forall i \in [\nobs],\; j \in \mathcal{J} \\
+  & \sum_{i=1}^{\nobs} \big(-h_j \alpha_{i,j} + b_j \beta_{i,j}\big) - \kappa_j \gamma \le 0 && \forall j \in \mathcal{J} \\
+  & \alpha_{i,j} \ge 0,\; \beta_{i,j} \ge 0,\; \gamma \ge 0 && \forall i \in [\nobs],\; j \in \mathcal{J} \\
+  \RFConstraints \\
+  \EtaRows \\
+  \RFDomains.
+\end{align*}
+}
+\textit{Remark:} M5 is used solely to validate M4 on small instances; it is not used inside Algorithm~1 or large benchmarks.
+
+\subsection{RQ1 and RQ3 Counterfactual Models (M6--M10)}
+
+\phantomsection\label{mod:m6}\addcontentsline{toc}{subsubsection}{(M6) Predictor-Level CF (RQ1)}
+\noindent\textbf{(M6) Predictor-Level CF (RQ1):}
+{\small
+\begin{align*}
+  \min_{\xc, \nu, \phi, \lambda, \mu, w, \eta} \quad & \DistUnweighted \\
+  \text{s.t.} \quad
+  & \sum_{i=1}^{\nobs} w_i \, y_{i,j} \ge \hat{y}_j^{\text{target}} && \forall j \in \mathcal{J}_{\text{inc}} \\
+  & \sum_{i=1}^{\nobs} w_i \, y_{i,j} \le \hat{y}_j^{\text{target}} && \forall j \in \mathcal{J}_{\text{dec}} \\
+  \RFConstraints \\
+  \EtaRows \\
+  \RFDomains.
+\end{align*}
+}
+Here $\mathcal{J}_{\text{inc}} = \{j \in \mathcal{J} : \zalt_j - z_j^* > 10^{-3}\}$ and $\mathcal{J}_{\text{dec}} = \{j \in \mathcal{J} : \zalt_j - z_j^* < -10^{-3}\}$. Note that $z^*$ and $\zalt$ do \emph{not} enter the constraints of M6; they are used only to define the forecast directions and evaluate post-hoc whether the resulting $x_{\text{pred}}^c$ satisfies $\sum_i w_i(x_{\text{pred}}^c) \delta_i^* \le 0$ and absolute optimality.
+
+\clearpage
+\phantomsection\label{mod:m7}\addcontentsline{toc}{subsubsection}{(M7) Min-Regret Fraction (RQ3-R3a)}
+\noindent\textbf{(M7) Min-Regret Fraction $\rho_{\min}$ (RQ3-R3a):}
+{\small
+\begin{align*}
+  \rho_{\min} = \min_{\xc, \nu, \phi, \lambda, \mu, w} \quad & \sum_{i=1}^{\nobs} w_i \, \frac{\delta_i^*}{\Delta_0} \\
+  \text{s.t.} \quad
+  \HardLockRows \\
+  \RFConstraints \\
+  \RFDomains.
+\end{align*}
+}
+\textit{Note:} Distance is computed post-hoc for reporting only. Whenever $\rho_{\min} > 0$, M9 (Hard-Lock Relative CF) is proven infeasible.
+
+\medskip
+\phantomsection\label{mod:m8}\addcontentsline{toc}{subsubsection}{(M8) Bounded-Regret CF (RQ3-R3b)}
+\noindent\textbf{(M8) Bounded-Regret CF (RQ3-R3b):}
+{\small
+\begin{align*}
+  \min_{\xc, \nu, \phi, \lambda, \mu, w, \eta} \quad & \DistUnweighted \\
+  \text{s.t.} \quad
+  & \sum_{i=1}^{\nobs} w_i \, \delta_i^* \le \rho \, \Delta_0 \\
+  \HardLockRows \\
+  \RFConstraints \\
+  \EtaRows \\
+  \RFDomains.
+\end{align*}
+}
+Solved for a prescribed regret fraction $\rho \ge \rho_{\min}$. In \texttt{6\_rq3\_actionability.ipynb}, $\rho$ is derived sequentially from M7 via $\rho = m \cdot \rho_{\min}$ with $m \in \{1.05, 1.10, 1.25\}$ whenever $\rho_{\min} > 0$, and $\rho = 0$ otherwise (so multiplying never tightens a non-positive $\rho_{\min}$).
+
+\clearpage
+\phantomsection\label{mod:m9}\addcontentsline{toc}{subsubsection}{(M9) Hard-Lock Relative CF (RQ3-R2)}
+\noindent\textbf{(M9) Hard-Lock Relative CF (RQ3-R2):}
+{\small
+\begin{align*}
+  \min_{\xc, \nu, \phi, \lambda, \mu, w, \eta} \quad & \DistUnweighted \\
+  \text{s.t.} \quad
+  & \sum_{i=1}^{\nobs} w_i \, \delta_i^* \le 0 \\
+  \HardLockRows \\
+  \RFConstraints \\
+  \EtaRows \\
+  \RFDomains.
+\end{align*}
+}
+
+\medskip
+\phantomsection\label{mod:m10}\addcontentsline{toc}{subsubsection}{(M10) Penalized Soft-Lock CF (RQ3-R4)}
+\noindent\textbf{(M10) Penalized Soft-Lock CF (RQ3-R4):}
+{\small
+\begin{align*}
+  \min_{\xc, \nu, \phi, \lambda, \mu, w, \eta} \quad & \DistWeighted \\
+  \text{s.t.} \quad
+  & \sum_{i=1}^{\nobs} w_i \, \delta_i^* \le 0 \\
+  \RFConstraints \\
+  \EtaRows \\
+  \RFDomains.
+\end{align*}
+}
+Here $\lambda^{\text{pen}}_p$ are hierarchical feature penalty weights ($0 < \lambda^{\text{pen}}_{\text{act}} \ll \lambda^{\text{pen}}_{\text{imm}}$, e.g., $1$ for promotions, $10$ for calendar/holiday/weekend, $20$ for oil price). In \texttt{6\_rq3\_actionability.ipynb}, these weights are passed explicitly only to M10 (not stored on \texttt{FeatureSchema}) so that R1 and M4 remain strictly unweighted.
+
+\clearpage
+\subsection{Planned Further Investigation: Multi-RF Product Clustering (M11)}
+
+In standard retail forecasting, products are often partitioned into clusters $\mathcal{K} = \{1, \dots, |\mathcal{K}|\}$ ($\mathcal{J} = \bigsqcup_{k \in \mathcal{K}} \mathcal{J}_k$) with one separate Random Forest $\mathcal{T}_k$ trained per cluster instead of one joint forest for all products. Each cluster produces its own scenario-weight vector $w^{(k)}(\xc) \in \Delta^{\nobs - 1}$, decoupling cross-cluster joint demand correlation while remaining coupled through the \emph{shared context} $\xc$ (same order-simplex $\mu_p^r$ and $\nu_{p,q}$) and the \emph{shared budget} $\sum_{j=1}^{\nprod} \kappa_j z_j \le K$. Letting $\delta_{i,k}^* = \sum_{j \in \mathcal{J}_k} \big(c_j(\zalt_j, y_{i,j}) - c_j(z_j^*, y_{i,j})\big)$, the planned clustered relative counterfactual MILP is:
+
+\medskip
+\phantomsection\label{mod:m11}\addcontentsline{toc}{subsubsection}{(M11) Multi-RF Clustered CF (planned)}
+\noindent\textbf{(M11) Multi-RF Clustered CF (planned, not yet implemented):}
+{\small
+\begin{align*}
+  \min_{\substack{\xc, \nu, \mu, \eta \\ \{\phi^{(k)}, \lambda^{(k)}, w^{(k)}\}_{k \in \mathcal{K}}}} \quad & \DistUnweighted \\
+  \text{s.t.} \quad
+  & \sum_{k \in \mathcal{K}} \sum_{i=1}^{\nobs} w_i^{(k)} \, \delta_{i,k}^* \le 0 \\
+  & \phi_{t,0}^{(k)} = 1 && \forall k \in \mathcal{K},\; t \in \mathcal{T}_k \\
+  & \phi_{t,v}^{(k)} = \phi_{t,\text{left}(v)}^{(k)} + \phi_{t,\text{right}(v)}^{(k)} && \forall k \in \mathcal{K},\; t \in \mathcal{T}_k,\; v \in \mathcal{V}_{k,t}^I \\
+  & \sum_{v \in \mathcal{V}_{k,t,\ell}^I} \phi_{t,\text{left}(v)}^{(k)} \le \lambda_{t,\ell}^{(k)},\;\;
+    \sum_{v \in \mathcal{V}_{k,t,\ell}^I} \phi_{t,\text{right}(v)}^{(k)} \le 1 - \lambda_{t,\ell}^{(k)} && \forall k \in \mathcal{K},\; t \in \mathcal{T}_k,\; \ell \in \mathcal{L}_{k,t} \\
+  & w_i^{(k)} = \frac{1}{|\mathcal{T}_k|} \sum_{t \in \mathcal{T}_k} \sum_{v \in \mathcal{V}_{k,t}^L} S_{k,t,v,i}\,\phi_{t,v}^{(k)} && \forall k \in \mathcal{K},\; i \in [\nobs] \\
+  & \mu_p^{r-1} \ge \mu_p^r && \forall p \in \mathcal{P}_N,\; r \in \{1,\dots,k_p\} \\
+  & \mu_p^r \le 1 - \phi_{t,\text{left}(v)}^{(k)},\;\;
+    \mu_p^{r-1} \le 1 - \epsilon_{p,r}^{L} \phi_{t,\text{left}(v)}^{(k)} && \forall k,\; p \in \mathcal{P}_N,\; r,\; t,\; v \in \mathcal{V}_{k,t,p,r}^I \\
+  & \mu_p^{r-1} \ge \phi_{t,\text{right}(v)}^{(k)},\;\;
+    \mu_p^r \ge \epsilon_{p,r}^{R} \phi_{t,\text{right}(v)}^{(k)} && \forall k,\; p \in \mathcal{P}_N,\; r,\; t,\; v \in \mathcal{V}_{k,t,p,r}^I \\
+  & \xc_p = s_p^0 + \sum_{r=0}^{k_p} (s_p^{r+1} - s_p^r)\,\mu_p^r && \forall p \in \mathcal{P}_N \\
+  & \xc_p \le 1 - \phi_{t,\text{left}(v)}^{(k)},\;\; \xc_p \ge \phi_{t,\text{right}(v)}^{(k)} && \forall k,\; p \in \mathcal{P}_B,\; t,\; v \in \mathcal{V}_{k,t,p}^I \\
+  & \sum_{q \in \mathcal{C}_p} \nu_{p,q} = 1 && \forall p \in \mathcal{P}_C \\
+  & \nu_{p,q} \le 1 - \phi_{t,\text{left}(v)}^{(k)},\;\; \nu_{p,q} \ge \phi_{t,\text{right}(v)}^{(k)} && \forall k,\; p \in \mathcal{P}_C,\; q,\; t,\; v \in \mathcal{V}_{k,t,p,q}^I \\
+  \EtaRows \\
+  & \phi_{t,v}^{(k)} \in [0,1],\; \lambda_{t,\ell}^{(k)} \in \{0,1\},\; w_i^{(k)} \in [0,1] && \forall k,\; t,\; v,\; \ell,\; i \\
+  & \mu_p^r \in [0,1],\; \xc_{p'} \in \{0,1\},\; \nu_{p'',q} \in \{0,1\} && \forall p \in \mathcal{P}_N,\; p' \in \mathcal{P}_B,\; p'' \in \mathcal{P}_C.
+\end{align*}
+}
+The lower-level decision problem decomposes additively in cost across clusters while coupled by the single budget constraint $\sum_{j \in \mathcal{J}} \kappa_j z_j \le K$, allowing direct comparison of MILP solvability, runtime, counterfactual distance, and out-of-sample decision cost against the single joint RF baseline.
+
+\clearpage
+\subsection{Planned Further Investigation: Absolute Min-Regret and \texorpdfstring{$\epsilon$}{eps}-Optimal Absolute CF (M12)}
+
+In the current codebase, bounded-regret relaxation (M7 and M8) operates on the \emph{Relative} gap $\sum_i w_i \delta_i^* \le \rho \Delta_0$ under hard-locked immutable features. As a planned next extension for the final paper, we formulate the exact \emph{Absolute} counterpart using an epigraph regret variable $\rho \ge 0$ inside the Algorithm~1 lazy-cut framework.
+
+\medskip
+\phantomsection\label{mod:m12a}\addcontentsline{toc}{subsubsection}{(M12a) Absolute Min-Regret Fraction (planned)}
+\noindent\textbf{(M12a) Absolute Min-Regret Fraction $\rho_{\min}^{\text{abs}}$ (planned, not yet implemented):}
+{\small
+\begin{align*}
+  \rho_{\min}^{\text{abs}} = \min_{\xc, \nu, \phi, \lambda, \mu, w, \rho} \quad & \rho \\
+  \text{s.t.} \quad
+  & \sum_{i=1}^{\nobs} w_i \, \delta_i^* \le \rho \, \Delta_0 \\
+  \HardLockRows \\
+  \RFConstraints \\
+  & \rho \ge 0, \quad \phi_{t,v} \in [0,1],\; \lambda_{t,\ell} \in \{0,1\},\; w_i \in [0,1] && \forall t,\; v,\; \ell,\; i \\
+  & \mu_p^r \in [0,1],\; \xc_{p'} \in \{0,1\},\; \nu_{p'',q} \in \{0,1\} && \forall p \in \mathcal{P}_N,\; p' \in \mathcal{P}_B,\; p'' \in \mathcal{P}_C.
+\end{align*}
+}
+\noindent\textit{Dynamic lazy cuts inside the callback:} On each integer-feasible incumbent $(x^{c,(k)}, \phi^{(k)}, w^{(k)}, \rho^{(k)})$, solve $z_k^* \in \text{M1}(w^{(k)})$. If $\sum_{i=1}^{\nobs} w_i^{(k)} \big(c(\zalt, y_i) - c(z_k^*, y_i)\big) > \max(\tau_{\text{tol}},\, \rho^{(k)} \Delta_0)$, add the leaf cut $\sum_{t=1}^T \phi_{t, v_t(x^{c,(k)})} \le T - 1$ and the epigraph cut $\sum_{i=1}^{\nobs} w_i \big(c(\zalt, y_i) - c(z_k^*, y_i)\big) \le \rho \, \Delta_0$.
+
+\medskip
+\phantomsection\label{mod:m12b}\addcontentsline{toc}{subsubsection}{(M12b) Eps-Optimal Absolute CF (planned)}
+\noindent\textbf{(M12b) $\epsilon$-Optimal Absolute CF (planned, not yet implemented):}
+Given a target relaxation level $\rho \ge \rho_{\min}^{\text{abs}}$ (e.g., $\rho = \rho_{\min}^{\text{abs}} \cdot m$ for $m \ge 1$), minimize the feature-scaled distance $\sum_{p \in \mathcal{P}_N \cup \mathcal{P}_B} \frac{1}{\sigma_p}(\eta_p^+ + \eta_p^-) + \sum_{p \in \mathcal{P}_C} \frac{1}{\sigma_p}(1 - \nu_{p,q_p^{\text{cur}}})$ subject to the same hard-lock and RF constraints as M12a, replacing the lazy-cut right-hand side with the fixed scalar $\rho \Delta_0$. Preliminary 20-pair tests with fixed $\rho \in \{0.00, 0.05, 0.10, 0.25, 0.50\}$ confirmed that relaxing from $\rho = 0$ to $\rho = 0.05$ raises hard-locked coverage from $1/20$ to $14/20$ while reducing mean distance from $11.08$ to $3.20$ and sparsity from $5.0$ to $2.5$.
+
+\end{document}

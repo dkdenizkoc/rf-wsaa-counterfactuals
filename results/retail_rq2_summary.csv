@@ -1,0 +1,7 @@
+group,n_scenarios,n_runs,abs_valid_rate,rel_valid_rate,refit_abs_rate,refit_rel_rate,oos_rel_rate,mean_abs_dist,std_abs_dist,mean_pairwise_l1,mean_jaccard,mean_time_s
+seed,3,15,0.6,1.0,0.0,1.0,0.533,9.636,1.058,5.843,0.759,2.432
+n_trees,4,20,0.85,1.0,0.0,1.0,0.85,11.719,1.947,2.165,0.851,3.279
+max_depth,2,10,0.5,1.0,0.0,1.0,0.2,8.537,1.846,10.202,0.625,2.924
+min_leaf,2,10,0.8,1.0,0.1,1.0,0.8,9.489,1.304,6.979,0.845,1.941
+block_bootstrap,7,35,0.086,1.0,0.0,1.0,0.086,9.258,0.283,,,2.101
+ALL,18,90,0.467,1.0,0.011,1.0,0.422,10.293,1.96,,,2.492
