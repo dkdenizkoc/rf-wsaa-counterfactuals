@@ -1,4 +1,4 @@
-"""Counterfactual MILP solvers for contextual multi-item newsvendor (M3-M5)."""
+"""Counterfactual MILP solvers for contextual multi-item newsvendor (M3-M5, M12a-M12b)."""
 
 from __future__ import annotations
 
@@ -506,3 +506,249 @@ class CounterfactualSolver:
             mip_gap=float(model.MIPGap),
         )
         return rho_min, res
+
+    def solve_min_abs_regret_rho(
+        self,
+        x_cur: np.ndarray,
+        z_star: np.ndarray,
+        z_alt: np.ndarray,
+    ) -> tuple[float, CounterfactualResult]:
+        """Compute the minimum absolute-regret fraction under hard-locked P_imm (M12a, FI1)."""
+        t0 = time.perf_counter()
+        self._validate_target(z_alt)
+        x_cur_arr = np.asarray(x_cur, dtype=np.float64)
+        w_cur = compute_rf_weights(self.forest, x_cur_arr)[0]
+        delta_star = compute_delta(self.nv_inst, self.Y_train, z_alt, z_star)
+        delta_0 = float(np.dot(w_cur, delta_star))
+        if delta_0 <= 1e-12:
+            raise ValueError(f"Baseline gap Delta_0 must be > 0 (got {delta_0:.6e}).")
+
+        model, builder = self._create_rf_milp(
+            "min_regret_abs_rho",
+            x_cur_arr,
+            lock_immutable=True,
+            lazy_constraints=True,
+            with_distance_objective=False,
+        )
+
+        n_obs = self.forest.n_train
+
+        rho = model.addVar(name="rho", lb=0.0, vtype=GRB.CONTINUOUS)
+        model.setObjective(
+            rho,
+            GRB.MINIMIZE,
+        )
+
+        model.addConstr(
+            gp.quicksum(builder.w[i] * float(delta_star[i]) for i in range(n_obs))
+            <= rho * delta_0,
+            name="abs_regret_bound",
+        )
+
+        c_alt = compute_scenario_costs(self.nv_inst, self.Y_train, z_alt)
+        w_vars = [builder.w[i] for i in range(n_obs)]
+        leaf_vars_by_tree = [
+            [(v, builder.phi[ts.tree_idx, v]) for v in ts.leaf_nodes]
+            for ts in self.forest.trees
+        ]
+
+        if self._nv_ws is None:
+            self._nv_ws = PrimalNewsvendorWorkspace(
+                self.nv_inst, self.Y_train, output_flag=0
+            )
+        nv_ws = self._nv_ws
+        stats = {"n_callbacks": 0, "n_valid_cuts": 0}
+
+        def callback(cb_model: gp.Model, where: int) -> None:
+            if where != GRB.Callback.MIPSOL:
+                return
+            stats["n_callbacks"] += 1
+
+            leaf_ids = {}
+            for t_idx, t_leaves in enumerate(leaf_vars_by_tree):
+                leaf_sol = cb_model.cbGetSolution([var for _, var in t_leaves])
+                best_idx = int(np.argmax(leaf_sol))
+                best_v, _ = t_leaves[best_idx]
+                leaf_ids[t_idx] = int(best_v)
+
+            w_vals = aggregate_leaf_weights(self.forest, leaf_ids)
+            sub_res = nv_ws.solve(w_vals, extract_duals=False)
+            if sub_res.z_opt is None:
+                raise RuntimeError(
+                    f"Callback PrimalNewsvendor subproblem failed with status {sub_res.status}."
+                )
+
+            gap = float(np.dot(w_vals, c_alt) - sub_res.obj)
+            rho_k = float(cb_model.cbGetSolution(rho))
+            if gap <= rho_k * delta_0 + self.tau_tol:
+                return
+
+            # Epigraph cut only: do NOT add a T-1 leaf cut, because a leaf tuple rejected
+            # at rho_k remains valid (and potentially optimal) at larger rho.
+            delta_k = compute_delta(
+                self.nv_inst, self.Y_train, z_alt, sub_res.z_opt
+            )
+            cb_model.cbLazy(
+                gp.quicksum(w_vars[i] * float(delta_k[i]) for i in range(n_obs))
+                <= rho * delta_0
+            )
+            stats["n_valid_cuts"] += 1
+
+        model.optimize(callback=callback)
+        elapsed = time.perf_counter() - t0
+
+        if not self._has_incumbent(model):
+            res = CounterfactualResult(
+                method="min_regret_abs_rho",
+                status=int(model.Status),
+                is_feasible=False,
+                x_cf=None,
+                w_cf=None,
+                distance=float("nan"),
+                delta_cf=float("nan"),
+                solve_time=elapsed,
+                n_callbacks=stats["n_callbacks"],
+                n_valid_cuts=stats["n_valid_cuts"],
+            )
+            return float("nan"), res
+
+        x_cf, w_cf, _ = builder.extract_solution()
+        delta_val = float(np.dot(w_cf, delta_star))
+        rho_abs = float(rho.X)
+
+        # Compute scaled l1 distance for reporting consistency.
+        dist = 0.0
+        for p in self.schema.numerical_cols + self.schema.binary_cols:
+            name = self.schema.logical_name_for_col(p)
+            dist += abs(float(x_cf[p] - x_cur_arr[p])) / self.schema.scale_for(name)
+        for g_name, cols in self.schema.categorical_groups.items():
+            l1_grp = sum(abs(float(x_cf[c] - x_cur_arr[c])) for c in cols)
+            dist += (0.5 * l1_grp) / self.schema.scale_for(g_name)
+
+        res = CounterfactualResult(
+            method="min_regret_abs_rho",
+            status=int(model.Status),
+            is_feasible=True,
+            x_cf=x_cf,
+            w_cf=w_cf,
+            distance=float(dist),
+            delta_cf=delta_val,
+            solve_time=elapsed,
+            n_callbacks=stats["n_callbacks"],
+            n_valid_cuts=stats["n_valid_cuts"],
+            mip_gap=float(model.MIPGap),
+        )
+        return rho_abs, res
+
+    def solve_absolute_bounded_regret(
+        self,
+        x_cur: np.ndarray,
+        z_star: np.ndarray,
+        z_alt: np.ndarray,
+        rho_target: float,
+    ) -> CounterfactualResult:
+        """Minimize feature distance subject to an absolute-regret bound (M12b, FI1)."""
+        t0 = time.perf_counter()
+        self._validate_target(z_alt)
+        if not np.isfinite(rho_target) or rho_target < 0.0:
+            raise ValueError(f"rho_target must be finite and nonnegative (got {rho_target}).")
+
+        x_cur_arr = np.asarray(x_cur, dtype=np.float64)
+        w_cur = compute_rf_weights(self.forest, x_cur_arr)[0]
+        delta_star = compute_delta(self.nv_inst, self.Y_train, z_alt, z_star)
+        delta_0 = float(np.dot(w_cur, delta_star))
+        if delta_0 <= 1e-12:
+            raise ValueError(f"Baseline gap Delta_0 must be > 0 (got {delta_0:.6e}).")
+
+        model, builder = self._create_rf_milp(
+            "absolute_bounded_regret_cf",
+            x_cur_arr,
+            lock_immutable=True,
+            lazy_constraints=True,
+            with_distance_objective=True,
+        )
+        n_obs = self.forest.n_train
+        regret_rhs = float(rho_target) * delta_0
+        model.addConstr(
+            gp.quicksum(builder.w[i] * float(delta_star[i]) for i in range(n_obs))
+            <= regret_rhs,
+            name="abs_regret_bound",
+        )
+
+        c_alt = compute_scenario_costs(self.nv_inst, self.Y_train, z_alt)
+        w_vars = [builder.w[i] for i in range(n_obs)]
+        leaf_vars_by_tree = [
+            [(v, builder.phi[ts.tree_idx, v]) for v in ts.leaf_nodes]
+            for ts in self.forest.trees
+        ]
+
+        if self._nv_ws is None:
+            self._nv_ws = PrimalNewsvendorWorkspace(
+                self.nv_inst, self.Y_train, output_flag=0
+            )
+        nv_ws = self._nv_ws
+        stats = {"n_callbacks": 0, "n_valid_cuts": 0}
+
+        def callback(cb_model: gp.Model, where: int) -> None:
+            if where != GRB.Callback.MIPSOL:
+                return
+            stats["n_callbacks"] += 1
+
+            leaf_ids: dict[int, int] = {}
+            for t_idx, t_leaves in enumerate(leaf_vars_by_tree):
+                leaf_sol = cb_model.cbGetSolution([var for _, var in t_leaves])
+                best_idx = int(np.argmax(leaf_sol))
+                best_v, _ = t_leaves[best_idx]
+                leaf_ids[t_idx] = int(best_v)
+
+            w_vals = aggregate_leaf_weights(self.forest, leaf_ids)
+            sub_res = nv_ws.solve(w_vals, extract_duals=False)
+            if sub_res.z_opt is None:
+                raise RuntimeError(
+                    f"Callback PrimalNewsvendor subproblem failed with status {sub_res.status}."
+                )
+
+            gap = float(np.dot(w_vals, c_alt) - sub_res.obj)
+            if gap <= regret_rhs + self.tau_tol:
+                return
+
+            delta_k = compute_delta(
+                self.nv_inst, self.Y_train, z_alt, sub_res.z_opt
+            )
+            cb_model.cbLazy(
+                gp.quicksum(w_vars[i] * float(delta_k[i]) for i in range(n_obs))
+                <= regret_rhs
+            )
+            stats["n_valid_cuts"] += 1
+
+        model.optimize(callback=callback)
+        elapsed = time.perf_counter() - t0
+
+        if not self._has_incumbent(model):
+            return CounterfactualResult(
+                method="absolute_bounded_regret",
+                status=int(model.Status),
+                is_feasible=False,
+                x_cf=None,
+                w_cf=None,
+                distance=float("nan"),
+                delta_cf=float("nan"),
+                solve_time=elapsed,
+                n_callbacks=stats["n_callbacks"],
+                n_valid_cuts=stats["n_valid_cuts"],
+            )
+
+        x_cf, w_cf, _ = builder.extract_solution()
+        return CounterfactualResult(
+            method="absolute_bounded_regret",
+            status=int(model.Status),
+            is_feasible=True,
+            x_cf=x_cf,
+            w_cf=w_cf,
+            distance=float(model.ObjVal),
+            delta_cf=float(np.dot(w_cf, delta_star)),
+            solve_time=elapsed,
+            n_callbacks=stats["n_callbacks"],
+            n_valid_cuts=stats["n_valid_cuts"],
+            mip_gap=float(model.MIPGap),
+        )

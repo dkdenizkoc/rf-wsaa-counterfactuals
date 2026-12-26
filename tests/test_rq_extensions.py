@@ -1,4 +1,4 @@
-"""Unit tests for RQ1 predictor-level (M6) and RQ3 bounded-regret (M7-M8) solvers."""
+"""Unit tests for RQ1 predictor-level (M6) and RQ3 bounded-regret solvers."""
 
 from __future__ import annotations
 
@@ -14,12 +14,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.counterfactuals import CounterfactualSolver
-from src.newsvendor import NewsvendorInstance, compute_delta, solve_primal_newsvendor
+from src.newsvendor import (
+    NewsvendorInstance,
+    compute_delta,
+    compute_scenario_costs,
+    solve_primal_newsvendor,
+)
 from src.rf_constraints import FeatureSchema, compute_rf_weights, extract_forest
 
 
 class TestRQExtensions(unittest.TestCase):
-    """Verify M6 predictor-level CF and M7 rho_min bounded-regret solver."""
+    """Verify M6, M7 rho_min, and M12a/M12b absolute-regret solvers."""
 
     def test_predictor_level_satisfies_target_forecast(self) -> None:
         rng = np.random.default_rng(11)
@@ -107,6 +112,39 @@ class TestRQExtensions(unittest.TestCase):
         )
         self.assertTrue(res_above.is_feasible)
         self.assertAlmostEqual(float(res_above.x_cf[1]), float(x_cur[1]), places=8)
+
+        rho_abs, res_abs_min = solver.solve_min_abs_regret_rho(x_cur, z_star, z_alt)
+        self.assertTrue(res_abs_min.is_feasible)
+        self.assertGreaterEqual(rho_abs, -1e-8)
+        self.assertGreaterEqual(rho_abs, rho_min - 1e-6)
+        self.assertGreaterEqual(res_abs_min.n_callbacks, 1)
+        self.assertAlmostEqual(float(res_abs_min.x_cf[1]), float(x_cur[1]), places=8)
+
+        w_abs_min = compute_rf_weights(forest, res_abs_min.x_cf)[0]
+        min_opt_cost = solve_primal_newsvendor(inst, Y, w_abs_min).obj
+        min_alt_cost = float(np.dot(w_abs_min, compute_scenario_costs(inst, Y, z_alt)))
+        self.assertLessEqual(min_alt_cost - min_opt_cost, rho_abs * delta_0 + 1e-4)
+
+        if rho_abs > 1e-3:
+            res_abs_below = solver.solve_absolute_bounded_regret(
+                x_cur, z_star, z_alt, rho_target=rho_abs - 1e-3
+            )
+            self.assertFalse(res_abs_below.is_feasible)
+
+        rho_target = rho_abs + 1e-3
+        res_abs_bounded = solver.solve_absolute_bounded_regret(
+            x_cur, z_star, z_alt, rho_target=rho_target
+        )
+        self.assertTrue(res_abs_bounded.is_feasible)
+        self.assertAlmostEqual(float(res_abs_bounded.x_cf[1]), float(x_cur[1]), places=8)
+
+        w_abs_bounded = compute_rf_weights(forest, res_abs_bounded.x_cf)[0]
+        abs_opt_cost = solve_primal_newsvendor(inst, Y, w_abs_bounded).obj
+        abs_alt_cost = float(
+            np.dot(w_abs_bounded, compute_scenario_costs(inst, Y, z_alt))
+        )
+        abs_regret = abs_alt_cost - abs_opt_cost
+        self.assertLessEqual(abs_regret, rho_target * delta_0 + 1e-4)
 
 
 if __name__ == "__main__":
