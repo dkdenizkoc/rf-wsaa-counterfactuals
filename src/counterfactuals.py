@@ -669,9 +669,10 @@ class CounterfactualSolver:
         )
         n_obs = self.forest.n_train
         regret_rhs = float(rho_target) * delta_0
+        init_rhs = regret_rhs + (self.tau_tol if rho_target > 0.0 else 0.0)
         model.addConstr(
             gp.quicksum(builder.w[i] * float(delta_star[i]) for i in range(n_obs))
-            <= regret_rhs,
+            <= init_rhs,
             name="abs_regret_bound",
         )
 

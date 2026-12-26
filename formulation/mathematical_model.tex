@@ -67,8 +67,8 @@ Table~\ref{tab:model_catalog} summarizes all implemented optimization models (\h
 \hyperref[mod:m9]{M9} & Hard-Lock Relative CF (RQ3-R2) & MILP & \texttt{solve\_relative(lock=True)} \\
 \hyperref[mod:m10]{M10} & Penalized Soft-Lock CF (RQ3-R4) & MILP & \texttt{solve\_relative(lock=False, penalties=$\lambda_p^{\text{pen}}$)} \\
 \hyperref[mod:m11]{M11} & Multi-RF Clustered CF & MILP (planned) & Further investigation ($|\mathcal{K}|$ separate forests) \\
-\hyperref[mod:m12a]{M12a} & Absolute Min-Regret $\rho_{\min}^{\text{abs}}$ & MILP (planned) & Epigraph $\rho$ inside Alg.~1 lazy cuts \\
-\hyperref[mod:m12b]{M12b} & $\epsilon$-Optimal Absolute CF & MILP (planned) & Hard-locked Alg.~1 relaxed by $\rho\Delta_0$ \\
+\hyperref[mod:m12a]{M12a} & Absolute Min-Regret $\rho_{\min}^{\text{abs}}$ & MILP + lazy cuts & \texttt{solve\_min\_abs\_regret\_rho} (epigraph $\rho$) \\
+\hyperref[mod:m12b]{M12b} & $\epsilon$-Optimal Absolute CF & MILP + lazy cuts & \texttt{solve\_absolute\_bounded\_regret} ($\rho\Delta_0$ bound) \\
 \bottomrule
 \end{tabular}
 \caption{Catalog of complete optimization models, problem classes, and Python implementation mapping.}
@@ -509,7 +509,7 @@ Here $\mathcal{J}_{\text{inc}} = \{j \in \mathcal{J} : \zalt_j - z_j^* > 10^{-3}
   \RFDomains.
 \end{align*}
 }
-Solved for a prescribed regret fraction $\rho \ge \rho_{\min}$. In \texttt{6\_rq3\_actionability.ipynb}, $\rho$ is derived sequentially from M7 via $\rho = m \cdot \rho_{\min}$ with $m \in \{1.05, 1.10, 1.25\}$ whenever $\rho_{\min} > 0$, and $\rho = 0$ otherwise (so multiplying never tightens a non-positive $\rho_{\min}$).
+Solved for a prescribed regret fraction $\rho \ge \rho_{\min}$. In \texttt{6\_rq3\_actionability.ipynb}, $\rho$ is derived sequentially from M7 via $\rho = m \cdot \rho_{\min}$ with $m \in \{1.00, 1.05, 1.10, 1.25, 1.50\}$ whenever $\rho_{\min} > 0$, and $\rho = 0$ otherwise (so multiplying never tightens a non-positive $\rho_{\min}$). Inclusion of $m = 1.00$ isolates Stage-2 distance minimization from regret relaxation.
 
 \clearpage
 \phantomsection\label{mod:m9}\addcontentsline{toc}{subsubsection}{(M9) Hard-Lock Relative CF (RQ3-R2)}
@@ -576,13 +576,13 @@ In standard retail forecasting, products are often partitioned into clusters $\m
 The lower-level decision problem decomposes additively in cost across clusters while coupled by the single budget constraint $\sum_{j \in \mathcal{J}} \kappa_j z_j \le K$, allowing direct comparison of MILP solvability, runtime, counterfactual distance, and out-of-sample decision cost against the single joint RF baseline.
 
 \clearpage
-\subsection{Planned Further Investigation: Absolute Min-Regret and \texorpdfstring{$\epsilon$}{eps}-Optimal Absolute CF (M12)}
+\subsection{Further Investigation: Absolute Min-Regret and \texorpdfstring{$\epsilon$}{eps}-Optimal Absolute CF (M12)}
 
-In the current codebase, bounded-regret relaxation (M7 and M8) operates on the \emph{Relative} gap $\sum_i w_i \delta_i^* \le \rho \Delta_0$ under hard-locked immutable features. As a planned next extension for the final paper, we formulate the exact \emph{Absolute} counterpart using an epigraph regret variable $\rho \ge 0$ inside the Algorithm~1 lazy-cut framework.
+In the core RQ3 pipeline, bounded-regret relaxation (M7 and M8) operates on the \emph{Relative} gap $\sum_i w_i \delta_i^* \le \rho \Delta_0$ under hard-locked immutable features. In \texttt{7\_fi1\_abs\_bounded\_regret.ipynb}, we implement the exact \emph{Absolute} counterpart using an epigraph regret variable $\rho \ge 0$ inside the lazy-cut framework.
 
 \medskip
-\phantomsection\label{mod:m12a}\addcontentsline{toc}{subsubsection}{(M12a) Absolute Min-Regret Fraction (planned)}
-\noindent\textbf{(M12a) Absolute Min-Regret Fraction $\rho_{\min}^{\text{abs}}$ (planned, not yet implemented):}
+\phantomsection\label{mod:m12a}\addcontentsline{toc}{subsubsection}{(M12a) Absolute Min-Regret Fraction}
+\noindent\textbf{(M12a) Absolute Min-Regret Fraction $\rho_{\min}^{\text{abs}}$:}
 {\small
 \begin{align*}
   \rho_{\min}^{\text{abs}} = \min_{\xc, \nu, \phi, \lambda, \mu, w, \rho} \quad & \rho \\
@@ -597,8 +597,8 @@ In the current codebase, bounded-regret relaxation (M7 and M8) operates on the \
 \noindent\textit{Dynamic lazy cuts inside the callback:} On each integer-feasible incumbent $(x^{c,(k)}, \phi^{(k)}, w^{(k)}, \rho^{(k)})$, solve $z_k^* \in \text{M1}(w^{(k)})$. If $\sum_{i=1}^{\nobs} w_i^{(k)} \big(c(\zalt, y_i) - c(z_k^*, y_i)\big) > \rho^{(k)} \Delta_0 + \tau_{\text{tol}}$, add \emph{only} the epigraph cut $\sum_{i=1}^{\nobs} w_i \big(c(\zalt, y_i) - c(z_k^*, y_i)\big) \le \rho \, \Delta_0$. Unlike M4 (where $\rho = 0$ is fixed), no $T - 1$ leaf cut is added, because a leaf tuple rejected at $\rho^{(k)}$ remains feasible and potentially optimal at a larger $\rho$.
 
 \medskip
-\phantomsection\label{mod:m12b}\addcontentsline{toc}{subsubsection}{(M12b) Eps-Optimal Absolute CF (planned)}
-\noindent\textbf{(M12b) $\epsilon$-Optimal Absolute CF (planned, not yet implemented):}
-Given a target relaxation level $\rho \ge \rho_{\min}^{\text{abs}}$ (e.g., $\rho = \rho_{\min}^{\text{abs}} \cdot m$ for $m \ge 1$), minimize the feature-scaled distance $\sum_{p \in \mathcal{P}_N \cup \mathcal{P}_B} \frac{1}{\sigma_p}(\eta_p^+ + \eta_p^-) + \sum_{p \in \mathcal{P}_C} \frac{1}{\sigma_p}(1 - \nu_{p,q_p^{\text{cur}}})$ subject to the same hard-lock and RF constraints as M12a, checking $\text{gap} > \rho \Delta_0 + \tau_{\text{tol}}$ and adding the epigraph cut with fixed right-hand side $\rho \Delta_0$. Preliminary 20-pair tests with fixed $\rho \in \{0.00, 0.05, 0.10, 0.25, 0.50\}$ confirmed that relaxing from $\rho = 0$ to $\rho = 0.05$ raises hard-locked coverage from $1/20$ to $14/20$ while reducing mean distance from $11.08$ to $3.20$ and sparsity from $5.0$ to $2.5$.
+\phantomsection\label{mod:m12b}\addcontentsline{toc}{subsubsection}{(M12b) Eps-Optimal Absolute CF}
+\noindent\textbf{(M12b) $\epsilon$-Optimal Absolute CF:}
+Given a target relaxation level $\rho \ge \rho_{\min}^{\text{abs}}$ (e.g., $\rho = \rho_{\min}^{\text{abs}} \cdot m$ for $m \in \{1.00, 1.05, 1.10, 1.25, 1.50\}$), minimize the feature-scaled distance $\sum_{p \in \mathcal{P}_N \cup \mathcal{P}_B} \frac{1}{\sigma_p}(\eta_p^+ + \eta_p^-) + \sum_{p \in \mathcal{P}_C} \frac{1}{\sigma_p}(1 - \nu_{p,q_p^{\text{cur}}})$ subject to the same hard-lock and RF constraints as M12a, initializing the baseline constraint with right-hand side $\rho \Delta_0 + \tau_{\text{tol}}$ (for $\rho > 0$), checking $\text{gap} > \rho \Delta_0 + \tau_{\text{tol}}$, and adding the epigraph cut with fixed right-hand side $\rho \Delta_0$.
 
 \end{document}
