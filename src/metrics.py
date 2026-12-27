@@ -7,11 +7,11 @@ import numpy as np
 from .newsvendor import (
     NewsvendorInstance,
     PrimalNewsvendorWorkspace,
-    compute_delta,
-    compute_scenario_costs,
+    compute_product_costs,
+    compute_product_delta,
     solve_primal_newsvendor,
 )
-from .rf_constraints import ExtractedForest, FeatureSchema, compute_rf_weights
+from .rf_constraints import FeatureSchema, ForestEnsemble, compute_ensemble_weights
 
 
 def scaled_l1_distance(schema: FeatureSchema, x_a: np.ndarray, x_b: np.ndarray) -> float:
@@ -52,7 +52,7 @@ def active_modified_features(
 
 
 def verify_counterfactual_validity(
-    forest: ExtractedForest,
+    ensemble: ForestEnsemble,
     inst: NewsvendorInstance,
     Y_train: np.ndarray,
     x_cf: np.ndarray,
@@ -61,16 +61,16 @@ def verify_counterfactual_validity(
     tol: float = 1e-5,
     workspace: PrimalNewsvendorWorkspace | None = None,
 ) -> dict[str, float | bool]:
-    """Re-evaluate RF weights and Newsvendor optimality independently at x_cf."""
-    w_true = compute_rf_weights(forest, x_cf)[0]
-    delta_star = compute_delta(inst, Y_train, z_alt, z_star)
-    delta_cf = float(np.dot(w_true, delta_star))
+    """Re-evaluate ensemble RF weights and Newsvendor optimality independently at x_cf."""
+    W_true = compute_ensemble_weights(ensemble, x_cf)
+    delta_2d = compute_product_delta(inst, Y_train, z_alt, z_star)
+    delta_cf = float(np.sum(W_true * delta_2d))
 
     if workspace is not None:
-        opt_res = workspace.solve(w_true, extract_duals=False)
+        opt_res = workspace.solve(W_true, extract_duals=False)
     else:
-        opt_res = solve_primal_newsvendor(inst, Y_train, w_true)
-    cost_alt = float(np.dot(w_true, compute_scenario_costs(inst, Y_train, z_alt)))
+        opt_res = solve_primal_newsvendor(inst, Y_train, W_true)
+    cost_alt = float(np.sum(W_true * compute_product_costs(inst, Y_train, z_alt)))
     abs_gap = float(cost_alt - opt_res.obj)
     return {
         "delta_cf_verified": delta_cf,

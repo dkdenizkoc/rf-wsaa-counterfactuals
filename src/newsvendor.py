@@ -66,21 +66,45 @@ def validate_demands_and_weights(
     w: np.ndarray,
     tol: float = 1e-7,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Validate shapes and nonnegativity of demand matrix Y and weight vector w."""
+    """Validate shapes and nonnegativity of demand matrix Y and weights w.
+
+    Accepts either shared 1D weights of shape (n_obs,) or product-specific 2D
+    weights of shape (n_obs, n_products). Returns (Y_arr, W_clean) where W_clean
+    is always 2D of shape (n_obs, n_products).
+    """
     Y_arr = np.asarray(Y, dtype=np.float64)
     w_arr = np.asarray(w, dtype=np.float64)
     if Y_arr.ndim != 2 or Y_arr.shape[1] != inst.n_products:
         raise ValueError(f"Expected Y of shape (n_obs, {inst.n_products}), got {Y_arr.shape}.")
-    if w_arr.shape != (Y_arr.shape[0],):
-        raise ValueError(f"Expected w of shape ({Y_arr.shape[0]},), got {w_arr.shape}.")
+    n_obs = Y_arr.shape[0]
     if np.any(Y_arr < -tol):
         raise ValueError("Realized demands Y must be nonnegative.")
     if np.any(w_arr < -tol):
         raise ValueError("Sample weights w must be nonnegative.")
-    w_clean = np.maximum(w_arr, 0.0)
-    if abs(float(w_clean.sum()) - 1.0) > 1e-4:
-        raise ValueError(f"Sample weights must sum to 1 (got {w_clean.sum():.8f}).")
-    return Y_arr, w_clean
+
+    if w_arr.ndim == 1:
+        if w_arr.shape != (n_obs,):
+            raise ValueError(f"Expected 1D w of shape ({n_obs},), got {w_arr.shape}.")
+        w_clean = np.maximum(w_arr, 0.0)
+        if abs(float(w_clean.sum()) - 1.0) > 1e-4:
+            raise ValueError(f"Sample weights must sum to 1 (got {w_clean.sum():.8f}).")
+        W_clean = np.repeat(w_clean[:, None], inst.n_products, axis=1)
+    elif w_arr.ndim == 2:
+        if w_arr.shape != (n_obs, inst.n_products):
+            raise ValueError(
+                f"Expected 2D w of shape ({n_obs}, {inst.n_products}), got {w_arr.shape}."
+            )
+        W_clean = np.maximum(w_arr, 0.0)
+        col_sums = W_clean.sum(axis=0)
+        if np.any(np.abs(col_sums - 1.0) > 1e-4):
+            raise ValueError(
+                f"Each column of sample weights must sum to 1 (got {col_sums})."
+            )
+    else:
+        raise ValueError(
+            f"Expected w of shape ({n_obs},) or ({n_obs}, {inst.n_products}), got {w_arr.shape}."
+        )
+    return Y_arr, W_clean
 
 
 def check_budget_feasible(
@@ -97,12 +121,12 @@ def check_budget_feasible(
     return float(inst.a @ z_arr) <= inst.K + tol
 
 
-def compute_scenario_costs(
+def compute_product_costs(
     inst: NewsvendorInstance,
     Y: np.ndarray,
     z: np.ndarray,
 ) -> np.ndarray:
-    """Compute per-observation newsvendor cost c(z, y_i) for all rows i."""
+    """Compute per-(observation, product) newsvendor cost matrix of shape (n_obs, n_products)."""
     Y_arr = np.asarray(Y, dtype=np.float64)
     z_arr = np.asarray(z, dtype=np.float64)
     if Y_arr.ndim != 2 or Y_arr.shape[1] != inst.n_products:
@@ -113,7 +137,26 @@ def compute_scenario_costs(
     diff = z_arr[None, :] - Y_arr
     overage = np.maximum(diff, 0.0) * inst.h[None, :]
     underage = np.maximum(-diff, 0.0) * inst.b[None, :]
-    return np.sum(overage + underage, axis=1)
+    return overage + underage
+
+
+def compute_product_delta(
+    inst: NewsvendorInstance,
+    Y: np.ndarray,
+    z_alt: np.ndarray,
+    z_ref: np.ndarray,
+) -> np.ndarray:
+    """Compute pairwise per-(observation, product) cost difference of shape (n_obs, n_products)."""
+    return compute_product_costs(inst, Y, z_alt) - compute_product_costs(inst, Y, z_ref)
+
+
+def compute_scenario_costs(
+    inst: NewsvendorInstance,
+    Y: np.ndarray,
+    z: np.ndarray,
+) -> np.ndarray:
+    """Compute per-observation newsvendor cost c(z, y_i) for all rows i."""
+    return compute_product_costs(inst, Y, z).sum(axis=1)
 
 
 def compute_delta(
@@ -123,7 +166,7 @@ def compute_delta(
     z_ref: np.ndarray,
 ) -> np.ndarray:
     """Compute pairwise scenario cost difference delta_i = c(z_alt, y_i) - c(z_ref, y_i)."""
-    return compute_scenario_costs(inst, Y, z_alt) - compute_scenario_costs(inst, Y, z_ref)
+    return compute_product_delta(inst, Y, z_alt, z_ref).sum(axis=1)
 
 
 class PrimalNewsvendorWorkspace:
@@ -180,10 +223,9 @@ class PrimalNewsvendorWorkspace:
     def solve(self, w: np.ndarray, extract_duals: bool = True) -> NewsvendorResult:
         """Update sample weights in Eq. (4) objective and solve PrimalNewsvendor(w)."""
         t0 = time.perf_counter()
-        _, w_clean = validate_demands_and_weights(self.inst, self.Y, w)
+        _, W_clean = validate_demands_and_weights(self.inst, self.Y, w)
 
-        obj_matrix = np.repeat(w_clean[:, None], self.n_products, axis=1)
-        self.u.Obj = obj_matrix
+        self.u.Obj = W_clean
         self.model.ModelSense = GRB.MINIMIZE
         self.model.optimize()
         elapsed = time.perf_counter() - t0
@@ -285,11 +327,13 @@ def solve_dual_newsvendor(
 ) -> NewsvendorResult:
     """Solve standalone extensive-form dual LP DualNewsvendor(w), Eq. (8)-(10)."""
     t0 = time.perf_counter()
-    Y_arr, w_clean = validate_demands_and_weights(inst, Y, w)
+    Y_arr, W_clean = validate_demands_and_weights(inst, Y, w)
+    if not np.allclose(W_clean, W_clean[:, :1], atol=1e-12):
+        raise ValueError("solve_dual_newsvendor supports only shared (K=1) weights across products.")
 
     model = gp.Model("DualNewsvendor")
     model.Params.OutputFlag = output_flag
-    alpha, beta, gamma, obj_expr = add_dual_newsvendor_block(model, inst, Y_arr, w_clean)
+    alpha, beta, gamma, obj_expr = add_dual_newsvendor_block(model, inst, Y_arr, W_clean[:, 0])
     model.setObjective(obj_expr, GRB.MAXIMIZE)
 
     model.optimize()

@@ -316,6 +316,195 @@ def compute_rf_weights(forest: ExtractedForest, X_query: np.ndarray) -> np.ndarr
     return np.vstack([aggregate_leaf_weights(forest, leaf_ids[row]) for row in range(m)])
 
 
+@dataclass(frozen=True)
+class DerivedFeature:
+    """Affine combination of base_schema columns used as a cluster forest input."""
+
+    name: str
+    coeffs: dict[int, float]
+    offset: float = 0.0
+
+    def __post_init__(self) -> None:
+        clean = {int(k): float(v) for k, v in self.coeffs.items()}
+        if not clean:
+            raise ValueError(f"DerivedFeature {self.name!r} must have non-empty coeffs.")
+        if any(k < 0 for k in clean):
+            raise ValueError(
+                f"DerivedFeature {self.name!r} coeff column indices must be >= 0."
+            )
+        object.__setattr__(self, "coeffs", clean)
+        object.__setattr__(self, "offset", float(self.offset))
+
+    def evaluate(self, X_base: np.ndarray) -> np.ndarray:
+        """Evaluate affine feature on 1D (n_base,) or 2D (m, n_base) array -> 1D (m,)."""
+        X_arr = np.asarray(X_base, dtype=np.float64)
+        if X_arr.ndim == 1:
+            X_arr = X_arr[None, :]
+        if X_arr.ndim != 2:
+            raise ValueError(f"Expected 1D or 2D X_base, got shape {X_arr.shape}.")
+        out = np.full(X_arr.shape[0], self.offset, dtype=np.float64)
+        for col, c in self.coeffs.items():
+            out += c * X_arr[:, col]
+        return out
+
+
+def build_cluster_X(
+    feature_specs: tuple[int | DerivedFeature, ...],
+    X_base: np.ndarray,
+) -> np.ndarray:
+    """Project base feature matrix (m, n_base) or (n_base,) to cluster input (m, d_k)."""
+    X_arr = np.asarray(X_base, dtype=np.float64)
+    if X_arr.ndim == 1:
+        X_arr = X_arr[None, :]
+    if X_arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D X_base, got shape {X_arr.shape}.")
+    if not feature_specs:
+        return np.empty((X_arr.shape[0], 0), dtype=np.float64)
+    cols: list[np.ndarray] = []
+    for spec in feature_specs:
+        if isinstance(spec, DerivedFeature):
+            cols.append(spec.evaluate(X_arr))
+        else:
+            cols.append(X_arr[:, int(spec)])
+    return np.column_stack(cols).astype(np.float64, copy=False)
+
+
+@dataclass(frozen=True)
+class ClusterForest:
+    """One extracted forest owning a disjoint subset of products and feature mapping."""
+
+    name: str
+    products: tuple[int, ...]
+    forest: ExtractedForest
+    feature_specs: tuple[int | DerivedFeature, ...]
+
+    def __post_init__(self) -> None:
+        prods = tuple(int(p) for p in self.products)
+        specs = tuple(self.feature_specs)
+        object.__setattr__(self, "products", prods)
+        object.__setattr__(self, "feature_specs", specs)
+
+        if len(prods) < 1:
+            raise ValueError(f"ClusterForest {self.name!r} must own at least one product.")
+        if any(p < 0 for p in prods):
+            raise ValueError(f"ClusterForest {self.name!r} product indices must be >= 0.")
+        if len(set(prods)) != len(prods):
+            raise ValueError(f"ClusterForest {self.name!r} product indices must be unique.")
+        if len(specs) != self.forest.schema.n_model_features:
+            raise ValueError(
+                f"ClusterForest {self.name!r} feature_specs length ({len(specs)}) must match "
+                f"forest.schema.n_model_features ({self.forest.schema.n_model_features})."
+            )
+
+
+@dataclass(frozen=True)
+class ForestEnsemble:
+    """Unified multi-cluster (or single-cluster) Random Forest ensemble."""
+
+    base_schema: FeatureSchema
+    clusters: tuple[ClusterForest, ...]
+
+    def __post_init__(self) -> None:
+        clusters = tuple(self.clusters)
+        object.__setattr__(self, "clusters", clusters)
+        if not clusters:
+            raise ValueError("ForestEnsemble must contain at least one ClusterForest.")
+
+        n_train_ref = clusters[0].forest.n_train
+        all_products: list[int] = []
+        n_base = self.base_schema.n_model_features
+        for cluster in clusters:
+            if cluster.forest.n_train != n_train_ref:
+                raise ValueError(
+                    f"Cluster {cluster.name!r} n_train ({cluster.forest.n_train}) != {n_train_ref}."
+                )
+            all_products.extend(cluster.products)
+            for spec in cluster.feature_specs:
+                if isinstance(spec, DerivedFeature):
+                    for col in spec.coeffs:
+                        if not (0 <= col < n_base):
+                            raise ValueError(
+                                f"DerivedFeature {spec.name!r} in cluster {cluster.name!r} "
+                                f"references column {col} outside range({n_base})."
+                            )
+                else:
+                    col = int(spec)
+                    if not (0 <= col < n_base):
+                        raise ValueError(
+                            f"Cluster {cluster.name!r} feature spec {col} outside range({n_base})."
+                        )
+
+        if len(set(all_products)) != len(all_products):
+            raise ValueError("Cluster product subsets must be disjoint.")
+        if set(all_products) != set(range(len(all_products))):
+            raise ValueError(
+                f"Cluster products {sorted(all_products)} must exhaust range({len(all_products)})."
+            )
+
+    @property
+    def n_train(self) -> int:
+        return self.clusters[0].forest.n_train
+
+    @property
+    def n_products(self) -> int:
+        return sum(len(c.products) for c in self.clusters)
+
+    @property
+    def n_clusters(self) -> int:
+        return len(self.clusters)
+
+    @property
+    def n_total_trees(self) -> int:
+        return sum(c.forest.n_trees for c in self.clusters)
+
+    @property
+    def product_to_cluster(self) -> dict[int, int]:
+        return {p: k for k, c in enumerate(self.clusters) for p in c.products}
+
+    @classmethod
+    def from_single_forest(
+        cls,
+        forest: ExtractedForest,
+        n_products: int,
+    ) -> "ForestEnsemble":
+        """Wrap a single ExtractedForest as a 1-cluster ForestEnsemble."""
+        return cls(
+            base_schema=forest.schema,
+            clusters=(
+                ClusterForest(
+                    name="all",
+                    products=tuple(range(int(n_products))),
+                    forest=forest,
+                    feature_specs=tuple(range(forest.schema.n_model_features)),
+                ),
+            ),
+        )
+
+
+def compute_ensemble_weights(ensemble: ForestEnsemble, X_query: np.ndarray) -> np.ndarray:
+    """Compute product-specific RF-wSAA weights over a ForestEnsemble.
+
+    Returns shape (n_train, n_products) for 1D X_query, or (m, n_train, n_products)
+    for 2D X_query.
+    """
+    X_arr = np.asarray(X_query, dtype=np.float64)
+    is_1d = X_arr.ndim == 1
+    if is_1d:
+        X_arr = X_arr[None, :]
+    if X_arr.ndim != 2 or X_arr.shape[1] != ensemble.base_schema.n_model_features:
+        raise ValueError(
+            f"Expected X_query shape (m, {ensemble.base_schema.n_model_features}), got {X_arr.shape}."
+        )
+
+    m = int(X_arr.shape[0])
+    W = np.zeros((m, ensemble.n_train, ensemble.n_products), dtype=np.float64)
+    for cluster in ensemble.clusters:
+        X_k = build_cluster_X(cluster.feature_specs, X_arr)
+        W_k = compute_rf_weights(cluster.forest, X_k)
+        W[:, :, list(cluster.products)] = W_k[:, :, None]
+    return W[0] if is_1d else W
+
+
 def _split_margin_eps(s_left: float, s_right: float, base_eps: float, side: str) -> float:
     """Ensure float64 MILP point clears sklearn float32 rounding and solver feasibility tolerance"""
     width = s_right - s_left
@@ -335,26 +524,34 @@ def _split_margin_eps(s_left: float, s_right: float, base_eps: float, side: str)
 
 
 class RFMILPBuilder:
-    """Adds Parmentier & Vidal (2021) RF routing, feature, and distance blocks to Gurobi."""
+    """Adds Parmentier & Vidal (2021) RF routing, shared/derived features, and distance blocks."""
 
-    def __init__(self, forest: ExtractedForest, model: gp.Model, eps_split: float = 1e-5) -> None:
-        self.forest = forest
-        self.schema = forest.schema
+    def __init__(self, ensemble: ForestEnsemble, model: gp.Model, eps_split: float = 1e-5) -> None:
+        self.ensemble = ensemble
+        self.schema = ensemble.base_schema
         self.model = model
         self.eps_split = float(eps_split)
 
-        self.phi: dict[tuple[int, int], gp.Var] = {}
-        self.lam: dict[tuple[int, int], gp.Var] = {}
-        self.w: dict[int, gp.Var] = {}
+        self.phi: dict[tuple[int, int, int], gp.Var] = {}
+        self.lam: dict[tuple[int, int, int], gp.Var] = {}
+        self.w: dict[tuple[int, int], gp.Var] = {}
         self.mu: dict[tuple[int, int], gp.Var] = {}
         self.x_c: dict[int, gp.Var] = {}
         self.nu: dict[tuple[str, int], gp.Var] = {}
         self.s_grid: dict[int, np.ndarray] = {}
+        self._num_split_nodes_by_base: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
         self._split_margin_constrs: dict[tuple[int, int], list[gp.Constr]] = {}
+
+        self.mu_derived: dict[tuple[int, int, int], gp.Var] = {}
+        self.x_derived: dict[tuple[int, int], gp.Var] = {}
+        self.s_grid_derived: dict[tuple[int, int], np.ndarray] = {}
+        self._derived_split_nodes: dict[tuple[int, int, int], list[tuple[int, int]]] = {}
+        self._derived_margin_constrs: dict[tuple[int, int, int], list[gp.Constr]] = {}
+        self._derived_specs: dict[tuple[int, int], DerivedFeature] = {}
         self._built = False
 
     def build_base_rf(self, x_cur: np.ndarray | None = None) -> None:
-        """Build feasible set F_RF implementing Eq. (11)-(26)."""
+        """Build feasible set F_RF implementing Eq. (11)-(26) over the ForestEnsemble."""
         if self._built:
             raise RuntimeError("RFMILPBuilder.build_base_rf() has already been called.")
 
@@ -366,57 +563,105 @@ class RFMILPBuilder:
                     f"Expected x_cur shape ({self.schema.n_model_features},), got {x_cur_arr.shape}."
                 )
 
+        self._build_forest_routing()
+        self._build_shared_features(x_cur_arr)
+        self._build_derived_features(x_cur_arr)
+        self._built = True
+
+    def _build_forest_routing(self) -> None:
+        """Add per-cluster tree flow, depth branching binaries, and sample weight aggregation."""
         m = self.model
-        T = self.forest.n_trees
+        for k, cluster in enumerate(self.ensemble.clusters):
+            forest = cluster.forest
+            T = forest.n_trees
+            for ts in forest.trees:
+                t = ts.tree_idx
+                for v in range(ts.n_nodes):
+                    self.phi[k, t, v] = m.addVar(
+                        lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"phi_{k}_{t}_{v}"
+                    )
+                for v in ts.leaf_nodes:
+                    if len(ts.leaf_samples[v][0]) == 0:
+                        m.addConstr(self.phi[k, t, v] == 0.0, name=f"rf_empty_{k}_{t}_{v}")
+                m.addConstr(self.phi[k, t, 0] == 1.0, name=f"rf_root_{k}_{t}")
 
-        # Tree flow and depth branching constraints: Eq. (11)-(16).
-        for ts in self.forest.trees:
-            t = ts.tree_idx
-            for v in range(ts.n_nodes):
-                self.phi[t, v] = m.addVar(lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"phi_{t}_{v}")
-            # Disable unpopulated leaves (empty training support cannot form wSAA weights).
-            for v in ts.leaf_nodes:
-                if len(ts.leaf_samples[v][0]) == 0:
-                    m.addConstr(self.phi[t, v] == 0.0, name=f"rf_empty_{t}_{v}")
-            # Eq. (11): root flow = 1.
-            m.addConstr(self.phi[t, 0] == 1.0, name=f"rf_root_{t}")
+                for v in ts.internal_nodes:
+                    l_v = int(ts.children_left[v])
+                    r_v = int(ts.children_right[v])
+                    m.addConstr(
+                        self.phi[k, t, v] == self.phi[k, t, l_v] + self.phi[k, t, r_v],
+                        name=f"rf_flow_{k}_{t}_{v}",
+                    )
 
-            # Eq. (12): flow conservation at internal nodes.
-            for v in ts.internal_nodes:
-                l_v = int(ts.children_left[v])
-                r_v = int(ts.children_right[v])
-                m.addConstr(self.phi[t, v] == self.phi[t, l_v] + self.phi[t, r_v], name=f"rf_flow_{t}_{v}")
+                for ell, nodes in ts.internal_by_depth.items():
+                    lam_ktl = m.addVar(vtype=GRB.BINARY, name=f"lam_{k}_{t}_{ell}")
+                    self.lam[k, t, ell] = lam_ktl
+                    m.addConstr(
+                        gp.quicksum(self.phi[k, t, int(ts.children_left[v])] for v in nodes)
+                        <= lam_ktl,
+                        name=f"rf_left_{k}_{t}_{ell}",
+                    )
+                    m.addConstr(
+                        gp.quicksum(self.phi[k, t, int(ts.children_right[v])] for v in nodes)
+                        <= 1.0 - lam_ktl,
+                        name=f"rf_right_{k}_{t}_{ell}",
+                    )
 
-            # Eq. (13)-(14), (16): depth-level branching binaries forcing phi integrality.
-            for ell, nodes in ts.internal_by_depth.items():
-                lam_tl = m.addVar(vtype=GRB.BINARY, name=f"lam_{t}_{ell}")
-                self.lam[t, ell] = lam_tl
-                m.addConstr(
-                    gp.quicksum(self.phi[t, int(ts.children_left[v])] for v in nodes) <= lam_tl,
-                    name=f"rf_left_{t}_{ell}",
-                )
-                m.addConstr(
-                    gp.quicksum(self.phi[t, int(ts.children_right[v])] for v in nodes) <= 1.0 - lam_tl,
-                    name=f"rf_right_{t}_{ell}",
-                )
+            inv_T = 1.0 / float(T)
+            for i in range(forest.n_train):
+                w_ki = m.addVar(lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"w_{k}_{i}")
+                self.w[k, i] = w_ki
+                links = forest.sample_leaf_links[i]
+                if links:
+                    m.addConstr(
+                        w_ki
+                        == inv_T * gp.quicksum(s_val * self.phi[k, t, v] for t, v, s_val in links),
+                        name=f"rf_w_{k}_{i}",
+                    )
+                else:
+                    m.addConstr(w_ki == 0.0, name=f"rf_w_{k}_{i}")
 
-        # Sample weights w_i coupled linearly to leaf indicators: Eq. (17).
-        inv_T = 1.0 / float(T)
-        for i in range(self.forest.n_train):
-            w_i = m.addVar(lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"w_{i}")
-            self.w[i] = w_i
-            links = self.forest.sample_leaf_links[i]
-            if links:
-                m.addConstr(
-                    w_i == inv_T * gp.quicksum(s_val * self.phi[t, v] for t, v, s_val in links),
-                    name=f"rf_w_{i}",
-                )
-            else:
-                m.addConstr(w_i == 0.0, name=f"rf_w_{i}")
+    def _build_shared_features(self, x_cur_arr: np.ndarray | None) -> None:
+        """Build shared base_schema variables with value-remapped threshold unions across clusters."""
+        m = self.model
+        num_set = set(self.schema.numerical_cols)
+        bin_set = set(self.schema.binary_cols)
+        cat_cols_set = {c for cols in self.schema.categorical_groups.values() for c in cols}
 
-        # Numerical feature order-simplex variables and split coupling: Eq. (19)-(23).
+        raw_num_thresholds: dict[int, list[float]] = {p: [] for p in self.schema.numerical_cols}
+        num_nodes_raw: dict[int, list[tuple[int, int, int, float]]] = {
+            p: [] for p in self.schema.numerical_cols
+        }
+        bin_nodes_by_base: dict[int, list[tuple[int, int, int]]] = {}
+        cat_nodes_by_base: dict[int, list[tuple[int, int, int]]] = {}
+
+        for k, cluster in enumerate(self.ensemble.clusters):
+            specs = cluster.feature_specs
+            for ts in cluster.forest.trees:
+                t = ts.tree_idx
+                for v in ts.internal_nodes:
+                    local_col = int(ts.features[v])
+                    spec = specs[local_col]
+                    if isinstance(spec, DerivedFeature):
+                        continue
+                    base_col = int(spec)
+                    if base_col in num_set:
+                        thr_val = float(ts.thresholds[v])
+                        raw_num_thresholds[base_col].append(thr_val)
+                        num_nodes_raw[base_col].append((k, t, v, thr_val))
+                    elif base_col in bin_set:
+                        bin_nodes_by_base.setdefault(base_col, []).append((k, t, v))
+                    elif base_col in cat_cols_set:
+                        cat_nodes_by_base.setdefault(base_col, []).append((k, t, v))
+                    else:
+                        raise ValueError(f"Unknown base_schema column index {base_col}.")
+
         for p in self.schema.numerical_cols:
-            thrs = self.forest.num_thresholds[p]
+            thrs = (
+                np.unique(np.asarray(raw_num_thresholds[p], dtype=np.float64))
+                if raw_num_thresholds[p]
+                else np.empty(0, dtype=np.float64)
+            )
             lo, hi = self.schema.bounds.get(p, (-1e3, 1e3))
             if x_cur_arr is not None:
                 lo = min(lo, float(x_cur_arr[p]))
@@ -434,36 +679,42 @@ class RFMILPBuilder:
             self.s_grid[p] = grid
             k_p = len(thrs)
 
+            thr_to_r = {float(val): idx0 + 1 for idx0, val in enumerate(thrs)}
+            for k, t, v, thr_val in num_nodes_raw[p]:
+                r = thr_to_r[thr_val]
+                self._num_split_nodes_by_base.setdefault((p, r), []).append((k, t, v))
+
             for r in range(k_p + 1):
                 self.mu[p, r] = m.addVar(lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"mu_{p}_{r}")
 
-            # Eq. (19): monotonicity mu_p^{r-1} >= mu_p^r.
             for r in range(1, k_p + 1):
                 m.addConstr(self.mu[p, r - 1] >= self.mu[p, r], name=f"num_mono_{p}_{r}")
 
-            # Eq. (20)-(22): couple interval fill to left/right branch flows.
-            # Guard left branch against float64->float32 rounding and solver feasibility tol.
             for r in range(1, k_p + 1):
                 eps_left = _split_margin_eps(float(grid[r - 1]), float(grid[r]), self.eps_split, "left")
                 eps_right = _split_margin_eps(float(grid[r]), float(grid[r + 1]), self.eps_split, "right")
-                for ts in self.forest.trees:
-                    t = ts.tree_idx
-                    for v in self.forest.num_split_nodes.get((t, p, r), ()):
-                        l_v = int(ts.children_left[v])
-                        r_v = int(ts.children_right[v])
-                        m.addConstr(self.mu[p, r] <= 1.0 - self.phi[t, l_v], name=f"num_L1_{p}_{t}_{v}")
-                        c_l2 = m.addConstr(
-                            self.mu[p, r - 1] <= 1.0 - eps_left * self.phi[t, l_v],
-                            name=f"num_L2_{p}_{t}_{v}",
-                        )
-                        m.addConstr(self.mu[p, r - 1] >= self.phi[t, r_v], name=f"num_R1_{p}_{t}_{v}")
-                        c_r2 = m.addConstr(
-                            self.mu[p, r] >= eps_right * self.phi[t, r_v],
-                            name=f"num_R2_{p}_{t}_{v}",
-                        )
-                        self._split_margin_constrs.setdefault((p, r), []).extend([c_l2, c_r2])
+                for k, t, v in self._num_split_nodes_by_base.get((p, r), ()):
+                    ts = self.ensemble.clusters[k].forest.trees[t]
+                    l_v = int(ts.children_left[v])
+                    r_v = int(ts.children_right[v])
+                    m.addConstr(
+                        self.mu[p, r] <= 1.0 - self.phi[k, t, l_v],
+                        name=f"num_L1_{p}_{k}_{t}_{v}",
+                    )
+                    c_l2 = m.addConstr(
+                        self.mu[p, r - 1] <= 1.0 - eps_left * self.phi[k, t, l_v],
+                        name=f"num_L2_{p}_{k}_{t}_{v}",
+                    )
+                    m.addConstr(
+                        self.mu[p, r - 1] >= self.phi[k, t, r_v],
+                        name=f"num_R1_{p}_{k}_{t}_{v}",
+                    )
+                    c_r2 = m.addConstr(
+                        self.mu[p, r] >= eps_right * self.phi[k, t, r_v],
+                        name=f"num_R2_{p}_{k}_{t}_{v}",
+                    )
+                    self._split_margin_constrs.setdefault((p, r), []).extend([c_l2, c_r2])
 
-            # Eq. (23): reconstruct continuous feature x_p^c.
             xc_var = m.addVar(lb=lo, ub=hi, vtype=GRB.CONTINUOUS, name=f"xc_{p}")
             self.x_c[p] = xc_var
             m.addConstr(
@@ -475,19 +726,16 @@ class RFMILPBuilder:
                 name=f"num_recon_{p}",
             )
 
-        # Binary feature splits: Eq. (24).
         for p in self.schema.binary_cols:
             xb = m.addVar(vtype=GRB.BINARY, name=f"xc_{p}")
             self.x_c[p] = xb
-            for ts in self.forest.trees:
-                t = ts.tree_idx
-                for v in self.forest.bin_split_nodes.get((t, p), ()):
-                    l_v = int(ts.children_left[v])
-                    r_v = int(ts.children_right[v])
-                    m.addConstr(xb <= 1.0 - self.phi[t, l_v], name=f"bin_L_{p}_{t}_{v}")
-                    m.addConstr(xb >= self.phi[t, r_v], name=f"bin_R_{p}_{t}_{v}")
+            for k, t, v in bin_nodes_by_base.get(p, ()):
+                ts = self.ensemble.clusters[k].forest.trees[t]
+                l_v = int(ts.children_left[v])
+                r_v = int(ts.children_right[v])
+                m.addConstr(xb <= 1.0 - self.phi[k, t, l_v], name=f"bin_L_{p}_{k}_{t}_{v}")
+                m.addConstr(xb >= self.phi[k, t, r_v], name=f"bin_R_{p}_{k}_{t}_{v}")
 
-        # Categorical one-hot variables and splits: Eq. (26).
         for g_name, cols in self.schema.categorical_groups.items():
             group_vars: list[gp.Var] = []
             for q_col in cols:
@@ -495,28 +743,145 @@ class RFMILPBuilder:
                 self.nu[g_name, q_col] = vq
                 self.x_c[q_col] = vq
                 group_vars.append(vq)
-                for ts in self.forest.trees:
-                    t = ts.tree_idx
-                    for v in self.forest.cat_split_nodes.get((t, q_col), ()):
-                        l_v = int(ts.children_left[v])
-                        r_v = int(ts.children_right[v])
-                        m.addConstr(vq <= 1.0 - self.phi[t, l_v], name=f"cat_L_{q_col}_{t}_{v}")
-                        m.addConstr(vq >= self.phi[t, r_v], name=f"cat_R_{q_col}_{t}_{v}")
+                for k, t, v in cat_nodes_by_base.get(q_col, ()):
+                    ts = self.ensemble.clusters[k].forest.trees[t]
+                    l_v = int(ts.children_left[v])
+                    r_v = int(ts.children_right[v])
+                    m.addConstr(vq <= 1.0 - self.phi[k, t, l_v], name=f"cat_L_{q_col}_{k}_{t}_{v}")
+                    m.addConstr(vq >= self.phi[k, t, r_v], name=f"cat_R_{q_col}_{k}_{t}_{v}")
             m.addConstr(gp.quicksum(group_vars) == 1.0, name=f"cat_simplex_{g_name}")
 
-        self._built = True
+    def _build_derived_features(self, x_cur_arr: np.ndarray | None) -> None:
+        """Build per-(cluster, local_col) variables and affine links for DerivedFeature specs."""
+        m = self.model
+        for k, cluster in enumerate(self.ensemble.clusters):
+            forest = cluster.forest
+            for local_col, spec in enumerate(cluster.feature_specs):
+                if not isinstance(spec, DerivedFeature):
+                    continue
+                self._derived_specs[(k, local_col)] = spec
+
+                lo_d = spec.offset
+                hi_d = spec.offset
+                for col, c in spec.coeffs.items():
+                    if col in self.s_grid:
+                        L_j = float(self.s_grid[col][0])
+                        U_j = float(self.s_grid[col][-1])
+                    else:
+                        L_j, U_j = 0.0, 1.0
+                    lo_d += c * (L_j if c >= 0.0 else U_j)
+                    hi_d += c * (U_j if c >= 0.0 else L_j)
+
+                raw_thrs: list[float] = []
+                raw_nodes: list[tuple[int, int, float]] = []
+                for ts in forest.trees:
+                    t = ts.tree_idx
+                    for v in ts.internal_nodes:
+                        if int(ts.features[v]) == local_col:
+                            thr_val = float(ts.thresholds[v])
+                            raw_thrs.append(thr_val)
+                            raw_nodes.append((t, v, thr_val))
+
+                thrs = (
+                    np.unique(np.asarray(raw_thrs, dtype=np.float64))
+                    if raw_thrs
+                    else np.empty(0, dtype=np.float64)
+                )
+                if x_cur_arr is not None:
+                    x_d_cur = float(spec.evaluate(x_cur_arr)[0])
+                    lo_d = min(lo_d, x_d_cur)
+                    hi_d = max(hi_d, x_d_cur)
+                if len(thrs) > 0:
+                    span = max(1.0, float(thrs[-1] - thrs[0]))
+                    if lo_d >= float(thrs[0]):
+                        lo_d = float(thrs[0]) - 0.1 * span
+                    if hi_d <= float(thrs[-1]):
+                        hi_d = float(thrs[-1]) + 0.1 * span
+                elif hi_d <= lo_d:
+                    hi_d = lo_d + 1.0
+
+                grid_d = np.concatenate(([lo_d], thrs, [hi_d]))
+                self.s_grid_derived[(k, local_col)] = grid_d
+                k_d = len(thrs)
+
+                thr_to_r = {float(val): idx0 + 1 for idx0, val in enumerate(thrs)}
+                for t, v, thr_val in raw_nodes:
+                    r = thr_to_r[thr_val]
+                    self._derived_split_nodes.setdefault((k, local_col, r), []).append((t, v))
+
+                for r in range(k_d + 1):
+                    self.mu_derived[k, local_col, r] = m.addVar(
+                        lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"mud_{k}_{local_col}_{r}"
+                    )
+
+                for r in range(1, k_d + 1):
+                    m.addConstr(
+                        self.mu_derived[k, local_col, r - 1] >= self.mu_derived[k, local_col, r],
+                        name=f"dnum_mono_{k}_{local_col}_{r}",
+                    )
+
+                for r in range(1, k_d + 1):
+                    eps_left = _split_margin_eps(
+                        float(grid_d[r - 1]), float(grid_d[r]), self.eps_split, "left"
+                    )
+                    eps_right = _split_margin_eps(
+                        float(grid_d[r]), float(grid_d[r + 1]), self.eps_split, "right"
+                    )
+                    for t, v in self._derived_split_nodes.get((k, local_col, r), ()):
+                        ts = forest.trees[t]
+                        l_v = int(ts.children_left[v])
+                        r_v = int(ts.children_right[v])
+                        m.addConstr(
+                            self.mu_derived[k, local_col, r] <= 1.0 - self.phi[k, t, l_v],
+                            name=f"dnum_L1_{k}_{local_col}_{t}_{v}",
+                        )
+                        c_l2 = m.addConstr(
+                            self.mu_derived[k, local_col, r - 1]
+                            <= 1.0 - eps_left * self.phi[k, t, l_v],
+                            name=f"dnum_L2_{k}_{local_col}_{t}_{v}",
+                        )
+                        m.addConstr(
+                            self.mu_derived[k, local_col, r - 1] >= self.phi[k, t, r_v],
+                            name=f"dnum_R1_{k}_{local_col}_{t}_{v}",
+                        )
+                        c_r2 = m.addConstr(
+                            self.mu_derived[k, local_col, r] >= eps_right * self.phi[k, t, r_v],
+                            name=f"dnum_R2_{k}_{local_col}_{t}_{v}",
+                        )
+                        self._derived_margin_constrs.setdefault((k, local_col, r), []).extend(
+                            [c_l2, c_r2]
+                        )
+
+                xd_var = m.addVar(
+                    lb=lo_d, ub=hi_d, vtype=GRB.CONTINUOUS, name=f"xd_{k}_{local_col}"
+                )
+                self.x_derived[(k, local_col)] = xd_var
+                m.addConstr(
+                    xd_var
+                    == lo_d
+                    + gp.quicksum(
+                        float(grid_d[r + 1] - grid_d[r]) * self.mu_derived[k, local_col, r]
+                        for r in range(k_d + 1)
+                    ),
+                    name=f"dnum_recon_{k}_{local_col}",
+                )
+                m.addConstr(
+                    xd_var
+                    == spec.offset
+                    + gp.quicksum(c * self.x_c[col] for col, c in spec.coeffs.items()),
+                    name=f"dnum_link_{k}_{local_col}",
+                )
 
     def add_distance_objective(
         self,
         x_cur: np.ndarray,
         penalties: dict[str, float] | None = None,
     ) -> gp.LinExpr:
-        """Build and set scaled mixed-type l1 distance objective (Eq. 27 / Regime 4)."""
+        """Build and set scaled mixed-type l1 distance objective over base_schema (Eq. 27)."""
         x_cur_arr = np.asarray(x_cur, dtype=np.float64)
         terms: list[gp.LinExpr | gp.Var] = []
         m = self.model
 
-        # Numerical and binary features: split |x_p^c - x_p^{n+1}| via eta^+ - eta^-.
         for p in self.schema.numerical_cols + self.schema.binary_cols:
             name = self.schema.logical_name_for_col(p)
             weight = self.schema.penalty_for(name, penalties) / self.schema.scale_for(name)
@@ -525,8 +890,6 @@ class RFMILPBuilder:
             m.addConstr(eta_p - eta_m == self.x_c[p] - float(x_cur_arr[p]), name=f"dist_split_{p}")
             terms.append(weight * (eta_p + eta_m))
 
-        # Categorical groups: since nu_{p,q} in {0,1} and sum_q nu_{p,q} = 1,
-        # 0.5 * sum_q |nu_{p,q} - nu_{p,q}^{n+1}| simplifies exactly to 1 - nu_{p, q_cur}.
         for g_name, cols in self.schema.categorical_groups.items():
             weight = self.schema.penalty_for(g_name, penalties) / self.schema.scale_for(g_name)
             active_cols = [c for c in cols if x_cur_arr[c] > 0.5]
@@ -542,15 +905,14 @@ class RFMILPBuilder:
         return obj_expr
 
     def fix_immutable_features(self, x_cur: np.ndarray) -> None:
-        """Lock all features in schema.immutable_features to x_cur (Regimes 2-3)."""
+        """Lock all features in base_schema.immutable_features (and fully locked derived features)."""
         x_cur_arr = np.asarray(x_cur, dtype=np.float64)
         removed_margins = False
+
         for p in self.schema.numerical_cols:
             if self.schema.logical_name_for_col(p) in self.schema.immutable_features:
                 x_val = float(x_cur_arr[p])
                 self.model.addConstr(self.x_c[p] == x_val, name=f"lock_{p}")
-                # Align split routing directly with sklearn float32 evaluation so exact
-                # threshold hits do not trigger false infeasibility from margin bands.
                 grid = self.s_grid.get(p)
                 if grid is not None and len(grid) > 2:
                     x_f32 = float(np.float32(x_val))
@@ -560,32 +922,73 @@ class RFMILPBuilder:
                             removed_margins = True
                         thr = float(grid[r])
                         goes_left = x_f32 <= thr
-                        for ts in self.forest.trees:
-                            t = ts.tree_idx
-                            for v in self.forest.num_split_nodes.get((t, p, r), ()):
-                                child = int(ts.children_right[v] if goes_left else ts.children_left[v])
-                                self.model.addConstr(
-                                    self.phi[t, child] == 0.0,
-                                    name=f"lock_branch_{p}_{t}_{v}",
-                                )
-        if removed_margins:
-            self.model.update()
+                        for k, t, v in self._num_split_nodes_by_base.get((p, r), ()):
+                            ts = self.ensemble.clusters[k].forest.trees[t]
+                            child = int(ts.children_right[v] if goes_left else ts.children_left[v])
+                            self.model.addConstr(
+                                self.phi[k, t, child] == 0.0,
+                                name=f"lock_branch_{p}_{k}_{t}_{v}",
+                            )
+
         for p in self.schema.binary_cols:
             if self.schema.logical_name_for_col(p) in self.schema.immutable_features:
                 val = 1.0 if x_cur_arr[p] > 0.5 else 0.0
                 self.model.addConstr(self.x_c[p] == val, name=f"lock_{p}")
+
         for g_name, cols in self.schema.categorical_groups.items():
             if g_name in self.schema.immutable_features:
                 for q_col in cols:
                     val = 1.0 if x_cur_arr[q_col] > 0.5 else 0.0
-                    self.model.addConstr(self.nu[g_name, q_col] == val, name=f"lock_{g_name}_{q_col}")
+                    self.model.addConstr(
+                        self.nu[g_name, q_col] == val, name=f"lock_{g_name}_{q_col}"
+                    )
 
-    def extract_solution(self) -> tuple[np.ndarray, np.ndarray, dict[int, int]]:
-        """Extract solved (x_cf, w_cf, leaf_by_tree) from an optimal/feasible Gurobi model."""
-        x_cf = np.array([float(self.x_c[c].X) for c in range(self.schema.n_model_features)], dtype=np.float64)
-        leaf_by_tree = {
-            ts.tree_idx: int(max(ts.leaf_nodes, key=lambda v: float(self.phi[ts.tree_idx, v].X)))
-            for ts in self.forest.trees
-        }
-        w_cf = aggregate_leaf_weights(self.forest, leaf_by_tree)
-        return x_cf, w_cf, leaf_by_tree
+        for (k, local_col), spec in self._derived_specs.items():
+            if all(
+                self.schema.logical_name_for_col(col) in self.schema.immutable_features
+                for col in spec.coeffs
+            ):
+                val = float(spec.evaluate(x_cur_arr)[0])
+                self.model.addConstr(
+                    self.x_derived[k, local_col] == val, name=f"lock_d_{k}_{local_col}"
+                )
+                grid_d = self.s_grid_derived.get((k, local_col))
+                if grid_d is not None and len(grid_d) > 2:
+                    val_f32 = float(np.float32(val))
+                    forest = self.ensemble.clusters[k].forest
+                    for r in range(1, len(grid_d) - 1):
+                        for c in self._derived_margin_constrs.pop((k, local_col, r), ()):
+                            self.model.remove(c)
+                            removed_margins = True
+                        thr = float(grid_d[r])
+                        goes_left = val_f32 <= thr
+                        for t, v in self._derived_split_nodes.get((k, local_col, r), ()):
+                            ts = forest.trees[t]
+                            child = int(ts.children_right[v] if goes_left else ts.children_left[v])
+                            self.model.addConstr(
+                                self.phi[k, t, child] == 0.0,
+                                name=f"lock_dbranch_{k}_{local_col}_{t}_{v}",
+                            )
+
+        if removed_margins:
+            self.model.update()
+
+    def extract_solution(self) -> tuple[np.ndarray, np.ndarray, dict[tuple[int, int], int]]:
+        """Extract solved (x_cf, W_cf, leaf_by_cluster_tree) from an optimal/feasible Gurobi model."""
+        x_cf = np.array(
+            [float(self.x_c[c].X) for c in range(self.schema.n_model_features)],
+            dtype=np.float64,
+        )
+        leaf_by_cluster_tree: dict[tuple[int, int], int] = {}
+        W_cf = np.zeros((self.ensemble.n_train, self.ensemble.n_products), dtype=np.float64)
+        for k, cluster in enumerate(self.ensemble.clusters):
+            leaf_ids_k: dict[int, int] = {}
+            for ts in cluster.forest.trees:
+                v_opt = int(
+                    max(ts.leaf_nodes, key=lambda v: float(self.phi[k, ts.tree_idx, v].X))
+                )
+                leaf_by_cluster_tree[(k, ts.tree_idx)] = v_opt
+                leaf_ids_k[ts.tree_idx] = v_opt
+            w_k = aggregate_leaf_weights(cluster.forest, leaf_ids_k)
+            W_cf[:, list(cluster.products)] = w_k[:, None]
+        return x_cf, W_cf, leaf_by_cluster_tree
