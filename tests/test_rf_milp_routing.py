@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 
 from src.rf_constraints import (
     FeatureSchema,
+    ForestEnsemble,
     RFMILPBuilder,
     compute_rf_weights,
     extract_forest,
@@ -43,30 +44,33 @@ class TestRFMILPRouting(unittest.TestCase):
         pred_cur = float(np.dot(w_cur, y))
         target_pred = pred_cur + 1.5
 
+        ensemble = ForestEnsemble.from_single_forest(forest, n_products=1)
+
         m = gp.Model("test_num_rf")
         m.Params.OutputFlag = 0
-        builder = RFMILPBuilder(forest, m, eps_split=1e-5)
+        builder = RFMILPBuilder(ensemble, m, eps_split=1e-5)
         builder.build_base_rf(x_cur)
         builder.add_distance_objective(x_cur)
         m.addConstr(
-            gp.quicksum(builder.w[i] * float(y[i]) for i in range(forest.n_train)) >= target_pred,
+            gp.quicksum(builder.w[0, i] * float(y[i]) for i in range(forest.n_train)) >= target_pred,
             name="force_shift",
         )
         m.optimize()
         self.assertEqual(m.Status, GRB.OPTIMAL)
 
-        # Verify continuous phi_{t,v} variables are pushed to exact {0, 1} by depth bounds.
+        # Verify continuous phi_{k,t,v} variables are pushed to exact {0, 1} by depth bounds.
         for var in builder.phi.values():
             val = float(var.X)
             self.assertLess(min(abs(val), abs(1.0 - val)), 1e-7)
 
         x_cf, w_cf, leaves = builder.extract_solution()
+        self.assertEqual(w_cf.shape, (forest.n_train, 1))
         applied = rf.apply(x_cf[None, :])[0]
-        for t, v in leaves.items():
+        for (_, t), v in leaves.items():
             self.assertEqual(int(applied[t]), v)
 
         w_direct = compute_rf_weights(forest, x_cf)[0]
-        np.testing.assert_allclose(w_cf, w_direct, atol=1e-8)
+        np.testing.assert_allclose(w_cf[:, 0], w_direct, atol=1e-8)
 
     def test_mixed_type_numerical_binary_categorical_and_lock(self) -> None:
         rng = np.random.default_rng(99)
@@ -90,6 +94,7 @@ class TestRFMILPRouting(unittest.TestCase):
             immutable_features=frozenset({"holiday", "season"}),
         )
         forest = extract_forest(rf, X, schema)
+        ensemble = ForestEnsemble.from_single_forest(forest, n_products=1)
 
         x_cur = np.array([2.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64)
         w_cur = compute_rf_weights(forest, x_cur)[0]
@@ -98,11 +103,11 @@ class TestRFMILPRouting(unittest.TestCase):
         # Test 1: Unlocked mixed-type solve.
         m1 = gp.Model("test_mixed_open")
         m1.Params.OutputFlag = 0
-        b1 = RFMILPBuilder(forest, m1)
+        b1 = RFMILPBuilder(ensemble, m1)
         b1.build_base_rf(x_cur)
         b1.add_distance_objective(x_cur)
         m1.addConstr(
-            gp.quicksum(b1.w[i] * float(y[i]) for i in range(n)) >= pred_cur + 4.0,
+            gp.quicksum(b1.w[0, i] * float(y[i]) for i in range(n)) >= pred_cur + 4.0,
             name="shift",
         )
         m1.optimize()
@@ -112,9 +117,9 @@ class TestRFMILPRouting(unittest.TestCase):
         self.assertIn(round(x_cf1[1]), (0, 1))
         self.assertAlmostEqual(float(np.sum(x_cf1[2:5])), 1.0, places=9)
         applied1 = rf.apply(x_cf1[None, :])[0]
-        for t, v in leaves1.items():
+        for (_, t), v in leaves1.items():
             self.assertEqual(int(applied1[t]), v)
-        np.testing.assert_allclose(w_cf1, compute_rf_weights(forest, x_cf1)[0], atol=1e-8)
+        np.testing.assert_allclose(w_cf1[:, 0], compute_rf_weights(forest, x_cf1)[0], atol=1e-8)
 
         # Verify hand-computed mixed l1 distance with sigma["promo"] = 2.0.
         expected_dist = abs(x_cf1[0] - x_cur[0]) / 2.0 + abs(x_cf1[1] - x_cur[1]) / 1.0 + 0.5 * float(
@@ -125,12 +130,12 @@ class TestRFMILPRouting(unittest.TestCase):
         # Test 2: Hard-lock holiday + season, allowing only promo (num0) to move.
         m2 = gp.Model("test_mixed_lock")
         m2.Params.OutputFlag = 0
-        b2 = RFMILPBuilder(forest, m2)
+        b2 = RFMILPBuilder(ensemble, m2)
         b2.build_base_rf(x_cur)
         b2.add_distance_objective(x_cur)
         b2.fix_immutable_features(x_cur)
         m2.addConstr(
-            gp.quicksum(b2.w[i] * float(y[i]) for i in range(n)) >= pred_cur + 2.0,
+            gp.quicksum(b2.w[0, i] * float(y[i]) for i in range(n)) >= pred_cur + 2.0,
             name="shift_locked",
         )
         m2.optimize()
@@ -138,9 +143,9 @@ class TestRFMILPRouting(unittest.TestCase):
         x_cf2, w_cf2, leaves2 = b2.extract_solution()
         np.testing.assert_allclose(x_cf2[1:], x_cur[1:], atol=1e-9)
         applied2 = rf.apply(x_cf2[None, :])[0]
-        for t, v in leaves2.items():
+        for (_, t), v in leaves2.items():
             self.assertEqual(int(applied2[t]), v)
-        np.testing.assert_allclose(w_cf2, compute_rf_weights(forest, x_cf2)[0], atol=1e-8)
+        np.testing.assert_allclose(w_cf2[:, 0], compute_rf_weights(forest, x_cf2)[0], atol=1e-8)
 
     def test_locked_immutable_feature_at_exact_split_threshold(self) -> None:
         X = np.array([[2.0, 0.0], [4.0, 1.0]], dtype=np.float64)
@@ -150,10 +155,11 @@ class TestRFMILPRouting(unittest.TestCase):
             X, names=["imm_feat", "act_feat"], immutable_features={"imm_feat"}
         )
         forest = extract_forest(rf, X, schema)
+        ensemble = ForestEnsemble.from_single_forest(forest, n_products=1)
 
         m = gp.Model("test_lock_exact_thr")
         m.Params.OutputFlag = 0
-        b = RFMILPBuilder(forest, m, eps_split=1e-5)
+        b = RFMILPBuilder(ensemble, m, eps_split=1e-5)
         x_cur = np.array([3.0, 0.0], dtype=np.float64)
         b.build_base_rf(x_cur)
         b.add_distance_objective(x_cur)
@@ -162,7 +168,7 @@ class TestRFMILPRouting(unittest.TestCase):
         self.assertEqual(m.Status, GRB.OPTIMAL)
         x_cf, _, leaves = b.extract_solution()
         self.assertAlmostEqual(x_cf[0], 3.0, places=9)
-        self.assertEqual(leaves[0], int(rf.apply(x_cf[None, :])[0, 0]))
+        self.assertEqual(leaves[(0, 0)], int(rf.apply(x_cf[None, :])[0, 0]))
 
 
 if __name__ == "__main__":

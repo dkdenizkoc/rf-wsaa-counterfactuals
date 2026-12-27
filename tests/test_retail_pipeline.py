@@ -21,7 +21,7 @@ from src.metrics import (
     verify_counterfactual_validity,
 )
 from src.newsvendor import NewsvendorInstance, solve_primal_newsvendor
-from src.rf_constraints import FeatureSchema, compute_rf_weights, extract_forest
+from src.rf_constraints import FeatureSchema, ForestEnsemble, compute_rf_weights, extract_forest
 
 
 class TestMetricsAndActionability(unittest.TestCase):
@@ -69,10 +69,11 @@ class TestMetricsAndActionability(unittest.TestCase):
         z_star = solve_primal_newsvendor(inst, Y, compute_rf_weights(forest, x_cur)[0]).z_opt
         z_alt = solve_primal_newsvendor(inst, Y, compute_rf_weights(forest, x_alt)[0]).z_opt
 
-        solver = CounterfactualSolver(forest, inst, Y)
+        ensemble = ForestEnsemble.from_single_forest(forest, inst.n_products)
+        solver = CounterfactualSolver(ensemble, inst, Y)
         res_open = solver.solve_relative(x_cur, z_star, z_alt, lock_immutable=False)
         self.assertTrue(res_open.is_feasible)
-        val = verify_counterfactual_validity(forest, inst, Y, res_open.x_cf, z_star, z_alt)
+        val = verify_counterfactual_validity(ensemble, inst, Y, res_open.x_cf, z_star, z_alt)
         self.assertTrue(bool(val["is_rel_valid"]))
 
         res_lock = solver.solve_relative(x_cur, z_star, z_alt, lock_immutable=True)

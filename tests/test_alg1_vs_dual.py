@@ -22,6 +22,8 @@ from src.newsvendor import (
 )
 from src.rf_constraints import (
     FeatureSchema,
+    ForestEnsemble,
+    compute_ensemble_weights,
     compute_rf_weights,
     extract_forest,
 )
@@ -66,9 +68,10 @@ class TestAlgorithm1VsDualCoupling(unittest.TestCase):
             if abs(float(np.dot(w_cur, compute_delta(inst, Y, z_alt, z_star)))) < 1e-4:
                 continue
 
-            solver = CounterfactualSolver(forest, inst, Y, tau_tol=1e-5, eps_split=1e-5)
+            ensemble = ForestEnsemble.from_single_forest(forest, n_products)
+            solver = CounterfactualSolver(ensemble, inst, Y, tau_tol=1e-5, eps_split=1e-5)
             res_rel = solver.solve_relative(x_cur, z_star, z_alt)
-            res_alg1 = solver.solve_absolute_alg1(x_cur, z_star, z_alt)
+            res_alg1 = solver.solve_absolute(x_cur, z_star, z_alt)
             res_dual = solver.solve_absolute_dual_coupling(x_cur, z_star, z_alt)
 
             self.assertEqual(res_alg1.is_feasible, res_dual.is_feasible)
@@ -80,7 +83,10 @@ class TestAlgorithm1VsDualCoupling(unittest.TestCase):
 
                 # Independently verify optimality of z_alt under RF weights at x^a.
                 w_true = compute_rf_weights(forest, res_alg1.x_cf)[0]
-                np.testing.assert_allclose(res_alg1.w_cf, w_true, atol=1e-7)
+                np.testing.assert_allclose(
+                    res_alg1.w_cf, compute_ensemble_weights(ensemble, res_alg1.x_cf), atol=1e-7
+                )
+                np.testing.assert_allclose(res_alg1.w_cf[:, 0], w_true, atol=1e-7)
                 sub_opt = solve_primal_newsvendor(inst, Y, w_true)
                 cost_alt = float(np.dot(w_true, compute_scenario_costs(inst, Y, z_alt)))
                 self.assertLessEqual(cost_alt - sub_opt.obj, 1e-4)
@@ -101,9 +107,10 @@ class TestAlgorithm1VsDualCoupling(unittest.TestCase):
         z_star = np.array([2.0], dtype=np.float64)
         z_alt = np.array([7.0], dtype=np.float64)
 
-        solver = CounterfactualSolver(forest, inst, Y, tau_tol=1e-5, eps_split=1e-5)
+        ensemble = ForestEnsemble.from_single_forest(forest, inst.n_products)
+        solver = CounterfactualSolver(ensemble, inst, Y, tau_tol=1e-5, eps_split=1e-5)
         res_rel = solver.solve_relative(x_cur, z_star, z_alt)
-        res_alg1 = solver.solve_absolute_alg1(x_cur, z_star, z_alt)
+        res_alg1 = solver.solve_absolute(x_cur, z_star, z_alt)
         res_dual = solver.solve_absolute_dual_coupling(x_cur, z_star, z_alt)
 
         self.assertTrue(res_rel.is_feasible)
@@ -123,7 +130,8 @@ class TestAlgorithm1VsDualCoupling(unittest.TestCase):
         inst = NewsvendorInstance(h=[1.0], b=[4.0], a=[2.0], K=5.0)
         rf = RandomForestRegressor(n_estimators=2, max_depth=2, random_state=0).fit(X, Y.ravel())
         forest = extract_forest(rf, X, FeatureSchema.from_all_numerical(X))
-        solver = CounterfactualSolver(forest, inst, Y)
+        ensemble = ForestEnsemble.from_single_forest(forest, inst.n_products)
+        solver = CounterfactualSolver(ensemble, inst, Y)
 
         with self.assertRaises(ValueError):
             solver.solve_relative(np.array([0.0]), np.array([1.0]), np.array([3.0]))

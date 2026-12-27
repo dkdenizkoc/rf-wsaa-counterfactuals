@@ -20,7 +20,13 @@ from src.newsvendor import (
     compute_scenario_costs,
     solve_primal_newsvendor,
 )
-from src.rf_constraints import FeatureSchema, compute_rf_weights, extract_forest
+from src.rf_constraints import (
+    FeatureSchema,
+    ForestEnsemble,
+    compute_ensemble_weights,
+    compute_rf_weights,
+    extract_forest,
+)
 
 
 class TestRQExtensions(unittest.TestCase):
@@ -50,13 +56,15 @@ class TestRQExtensions(unittest.TestCase):
         x_alt = np.array([8.5, 2.0], dtype=np.float64)
         z_alt = solve_primal_newsvendor(inst, Y, compute_rf_weights(forest, x_alt)[0]).z_opt
 
-        solver = CounterfactualSolver(forest, inst, Y)
+        ensemble = ForestEnsemble.from_single_forest(forest, inst.n_products)
+        solver = CounterfactualSolver(ensemble, inst, Y)
         res = solver.solve_predictor_level(
             x_cur, y_target, j_inc=[0], z_star=z_star, z_alt=z_alt
         )
         self.assertTrue(res.is_feasible)
         w_true = compute_rf_weights(forest, res.x_cf)[0]
-        np.testing.assert_allclose(res.w_cf, w_true, atol=1e-7)
+        np.testing.assert_allclose(res.w_cf, compute_ensemble_weights(ensemble, res.x_cf), atol=1e-7)
+        np.testing.assert_allclose(res.w_cf[:, 0], w_true, atol=1e-7)
         self.assertGreaterEqual(float((w_true @ Y)[0]), float(y_target[0]) - 1e-6)
 
     def test_min_regret_rho_exact_threshold(self) -> None:
@@ -92,11 +100,14 @@ class TestRQExtensions(unittest.TestCase):
         delta_0 = float(np.dot(w_cur, compute_delta(inst, Y, z_alt, z_star)))
         self.assertGreater(delta_0, 0.1)
 
-        solver = CounterfactualSolver(forest, inst, Y)
+        ensemble = ForestEnsemble.from_single_forest(forest, inst.n_products)
+        solver = CounterfactualSolver(ensemble, inst, Y)
         res_locked = solver.solve_relative(x_cur, z_star, z_alt, lock_immutable=True)
         self.assertFalse(res_locked.is_feasible)
 
-        rho_min, res_rho = solver.solve_min_regret_rho(x_cur, z_star, z_alt)
+        rho_min, res_rho = solver.solve_min_regret(
+            x_cur, z_star, z_alt, mode="relative", lock_immutable=True
+        )
         self.assertTrue(res_rho.is_feasible)
         self.assertGreater(rho_min, 0.0)
         self.assertLess(rho_min, 1.0)
@@ -113,7 +124,9 @@ class TestRQExtensions(unittest.TestCase):
         self.assertTrue(res_above.is_feasible)
         self.assertAlmostEqual(float(res_above.x_cf[1]), float(x_cur[1]), places=8)
 
-        rho_abs, res_abs_min = solver.solve_min_abs_regret_rho(x_cur, z_star, z_alt)
+        rho_abs, res_abs_min = solver.solve_min_regret(
+            x_cur, z_star, z_alt, mode="absolute", lock_immutable=True
+        )
         self.assertTrue(res_abs_min.is_feasible)
         self.assertGreaterEqual(rho_abs, -1e-8)
         self.assertGreaterEqual(rho_abs, rho_min - 1e-6)
@@ -126,14 +139,24 @@ class TestRQExtensions(unittest.TestCase):
         self.assertLessEqual(min_alt_cost - min_opt_cost, rho_abs * delta_0 + 1e-4)
 
         if rho_abs > 1e-3:
-            res_abs_below = solver.solve_absolute_bounded_regret(
-                x_cur, z_star, z_alt, rho_target=rho_abs - 1e-3
+            res_abs_below = solver.solve_absolute(
+                x_cur,
+                z_star,
+                z_alt,
+                lock_immutable=True,
+                regret_rhs=(rho_abs - 1e-3) * delta_0,
+                add_leaf_cut=False,
             )
             self.assertFalse(res_abs_below.is_feasible)
 
         rho_target = rho_abs + 1e-3
-        res_abs_bounded = solver.solve_absolute_bounded_regret(
-            x_cur, z_star, z_alt, rho_target=rho_target
+        res_abs_bounded = solver.solve_absolute(
+            x_cur,
+            z_star,
+            z_alt,
+            lock_immutable=True,
+            regret_rhs=rho_target * delta_0,
+            add_leaf_cut=False,
         )
         self.assertTrue(res_abs_bounded.is_feasible)
         self.assertAlmostEqual(float(res_abs_bounded.x_cf[1]), float(x_cur[1]), places=8)
