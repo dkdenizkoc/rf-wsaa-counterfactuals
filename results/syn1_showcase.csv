@@ -1,4 +1,4 @@
 model,feasible,promo,weekend,distance,leaf_cuts,time_s
-M3: Relative,True,5.000027,0,3.500027,0,0.0046
-M4: Alg. 1,True,7.750032,0,6.250032,1,0.0417
-M5: Dual Coupling,True,7.750032,0,6.250032,0,0.0581
+M3: Relative,True,5.000027,0,3.500027,0,0.0035
+M4: Alg. 1,True,7.750032,0,6.250032,1,0.0355
+M5: Dual Coupling,True,7.750032,0,6.250032,0,0.0515
